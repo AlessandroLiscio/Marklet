@@ -95,8 +95,10 @@ def new_file_in_explorer(page, vault):
     if not created.is_file() or created.stat().st_size != 0:
         raise RuntimeError("selftest.md was not created empty")
 
-    # The toolbar is there in an editing mode, and a button edits the buffer.
+    # The toolbar is there in an editing mode, and a button edits the buffer. Table opens a size
+    # picker since #129, so the table appears when a cell of the grid is chosen, not on the button.
     page.locator('[role="toolbar"] [data-kind="table"]').click()
+    page.locator('.picker .cell[data-cols="3"][data-rows="3"]').click()
     page.locator(".cm-content", has_text="| Column | Column | Column |").wait_for(timeout=WAIT_MS)
 
     ask("selftest")
