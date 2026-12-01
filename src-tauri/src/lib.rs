@@ -14,6 +14,7 @@
 //!   `[[wiki-links]]` for the render core through a callback.
 //! - [`store`] persists settings and reading positions; [`watch`] reports that
 //!   a file changed on disk.
+//! - [`scratch`] does the file work behind temporary notes.
 //! - [`platform`] is OS integration — file association and the Explorer verbs.
 //!
 //! [`ipc`] is the **only** module declaring `#[tauri::command]`, and
@@ -29,6 +30,7 @@ pub mod ipc;
 pub mod platform;
 pub mod protocol;
 pub mod render;
+pub mod scratch;
 pub mod store;
 pub mod vault;
 pub mod watch;
@@ -159,6 +161,20 @@ pub fn run(job: cli::WindowJob, started: Instant) {
         // the moment the function returns and live reload silently never fires.
         .manage(ipc::PickedSave::default())
         .manage(std::sync::Mutex::new(Option::<watch::Watch>::None))
+        // Which temporary notes this run made and where they were saved, and
+        // whether closing has to ask first.
+        .manage(ipc::ScratchNotes::default())
+        .manage(ipc::CloseGuard::default())
+        // Held back only while the webview has armed the guard; it then asks
+        // the user and ends the window with `close_window`.
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.state::<ipc::CloseGuard>().armed() {
+                    api.prevent_close();
+                    let _ = window.emit("close-requested", ());
+                }
+            }
+        })
         .register_uri_scheme_protocol("marklet", move |_ctx, request| {
             protocol::handle(&protocol_root, &request)
         })
@@ -190,7 +206,12 @@ pub fn run(job: cli::WindowJob, started: Instant) {
             ipc::pick_folder,
             ipc::pick_save,
             ipc::create_note,
-            ipc::new_note_dialog,
+            ipc::new_scratch,
+            ipc::save_scratch_as,
+            ipc::discard_scratch,
+            ipc::ask_unsaved,
+            ipc::set_close_guard,
+            ipc::close_window,
             ipc::check_update,
             ipc::install_update,
         ])
