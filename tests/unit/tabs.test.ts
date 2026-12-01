@@ -18,6 +18,7 @@ import {
   openTab,
   popClosed,
   rememberLine,
+  retargetTab,
   tabLabel,
   type Tab,
   type TabState,
@@ -102,6 +103,53 @@ describe('closeTab', () => {
     const s = three();
     expect(closeTab(s, 9)).toBe(s);
     expect(closeTab(s, -1)).toBe(s);
+  });
+});
+
+describe('retargetTab', () => {
+  const note: Tab = { path: 'tmp/Untitled-1.md', title: 'Untitled-1.md', line: 7, scratch: true };
+
+  /** `a`, the temporary note, `c`, with the note showing. */
+  function withNote(): TabState {
+    let s = openTab(EMPTY, tab('a'));
+    s = openTab(s, note);
+    s = openTab(s, tab('c'));
+    return activateTab(s, 1);
+  }
+
+  it('keeps the place, the line and the active tab, and is no longer temporary', () => {
+    const s = retargetTab(withNote(), note.path, { path: 'kept.md', title: 'kept.md' });
+
+    expect(s.tabs.map((t) => t.path)).toEqual(['a', 'kept.md', 'c']);
+    expect(s.active).toBe(1);
+    expect(s.tabs[1]).toMatchObject({ line: 7, scratch: false });
+  });
+
+  it('drops another tab already on that file, and stays on the tab being read', () => {
+    const s = retargetTab(activateTab(withNote(), 2), note.path, { path: 'a', title: 'a' });
+
+    expect(s.tabs.map((t) => t.path)).toEqual(['a', 'c']);
+    expect(activeTab(s)?.path).toBe('c');
+  });
+
+  it('shows the moved note when the dropped duplicate was showing', () => {
+    const s = retargetTab(activateTab(withNote(), 0), note.path, { path: 'a', title: 'a' });
+
+    expect(s.tabs).toHaveLength(2);
+    expect(s.active).toBe(0);
+    expect(activeTab(s)?.line).toBe(7);
+  });
+
+  it('ignores a path with no tab', () => {
+    const s = withNote();
+    expect(retargetTab(s, 'nope', { path: 'x', title: 'x' })).toBe(s);
+  });
+
+  it('never offers a closed temporary note for reopening', () => {
+    const s = closeTab(withNote(), 1);
+
+    expect(s.tabs.map((t) => t.path)).toEqual(['a', 'c']);
+    expect(popClosed(s)).toBeNull();
   });
 });
 

@@ -71,6 +71,7 @@ export const GROUPS: Group[] = [
   {
     title: 'Opening and reading',
     items: [
+      { keys: 'Ctrl+N', what: 'a new, temporary note — the first save asks where it goes', where: APP },
       { keys: 'Ctrl+O', what: 'open a file', where: APP },
       { keys: 'Ctrl+Shift+O', what: 'open a folder', where: APP },
       { keys: 'Ctrl + wheel', what: 'zoom the document', where: null },
