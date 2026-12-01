@@ -5,6 +5,7 @@ import type { Settings } from '../../src/lib/ipc';
 
 const written: Settings[] = [];
 let stored: Settings = { ...DEFAULT_SETTINGS };
+let installs = 0;
 
 vi.mock('../../src/lib/ipc', () => ({
   readSettings: () => Promise.resolve(stored),
@@ -12,17 +13,22 @@ vi.mock('../../src/lib/ipc', () => ({
     written.push(s);
     return Promise.resolve();
   },
-  checkUpdate: () => Promise.resolve(null),
-  installUpdate: () => Promise.resolve(),
+  checkUpdate: () => Promise.resolve({ version: '9.9.9', notes: null }),
+  installUpdate: () => {
+    installs += 1;
+    return Promise.resolve();
+  },
 }));
 
 // Imported after the mock is registered.
 const { default: Panel } = await import('../../src/lib/settings/panel.svelte');
 
-async function open(): Promise<{ root: HTMLElement; done: () => void }> {
+async function open(
+  props: { beforeInstall?: () => Promise<boolean> } = {},
+): Promise<{ root: HTMLElement; done: () => void }> {
   const root = document.createElement('div');
   document.body.append(root);
-  const app = mount(Panel, { target: root });
+  const app = mount(Panel, { target: root, props });
   await Promise.resolve();
   await Promise.resolve();
   flushSync();
@@ -39,6 +45,7 @@ async function open(): Promise<{ root: HTMLElement; done: () => void }> {
 
 beforeEach(() => {
   written.length = 0;
+  installs = 0;
   stored = { ...DEFAULT_SETTINGS };
   window.matchMedia ??= ((q: string) => ({ matches: false, media: q })) as typeof window.matchMedia;
 });
@@ -72,6 +79,27 @@ describe('the settings panel', () => {
       expect(written.at(-1)?.accent_hue).toBe(PALETTE_HUES.violet);
       done();
     });
+  });
+
+  // Full edition only: lite has no updater, and this suite runs as full by default.
+  it.skipIf(__MARKLET_EDITION__ === 'lite').each([
+    ['aborts when the unsaved-text prompt is cancelled', { beforeInstall: async () => false }, 0],
+    ['installs once that prompt is settled', { beforeInstall: async () => true }, 1],
+    ['aborts with no prompt wired', {}, 0],
+  ])('an update %s', async (_name, props, expected) => {
+    const { root, done } = await open(props);
+    const click = async (text: string) => {
+      const found = [...root.querySelectorAll('button')].find((b) => b.textContent?.trim() === text);
+      (found as HTMLButtonElement).click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      flushSync();
+    };
+
+    await click('Check for updates');
+    await click('Install and restart');
+
+    expect(installs).toBe(expected);
+    done();
   });
 
   it('has no separate Accent hue heading', () => {

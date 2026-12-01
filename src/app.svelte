@@ -21,7 +21,7 @@
     setDocument,
     visibleLine,
   } from './lib/doc';
-  import { createEditController, type EditController, type EditMode } from './lib/edit';
+  import { createEditController, editShortcut, type EditController, type EditMode } from './lib/edit';
   import Outline from './lib/outline.svelte';
   import SettingsPanel from './lib/settings/panel.svelte';
   import Sidebar from './lib/sidebar/sidebar.svelte';
@@ -31,12 +31,21 @@
     closeTab,
     cycle,
     EMPTY,
+    indexOfPath,
     openTab,
     popClosed,
     rememberLine,
+    retargetTab,
     type TabState,
   } from './lib/tabs';
+  import { createUnsaved } from './lib/unsaved';
   import {
+    askUnsaved,
+    closeWindow,
+    discardScratch,
+    newScratch,
+    saveScratchAs,
+    setCloseGuard,
     exportHtml,
     exportPdf,
     isIpcError,
@@ -44,7 +53,6 @@
     openDocument,
     openExternal,
     openNote,
-    newNoteDialog,
     pickFile,
     pickFolder,
     pickSave,
@@ -78,7 +86,8 @@
   function seedTabs(): TabState {
     const boot = currentDocument();
     if (boot === null) return EMPTY;
-    return { tabs: [{ path: boot.path, title: boot.title, line: 0 }], active: 0, closed: [] };
+    const tab = { path: boot.path, title: boot.title, line: 0, scratch: boot.scratch };
+    return { tabs: [tab], active: 0, closed: [] };
   }
 
   /** Published for `content.css` and the split toggle, which sit under it. */
@@ -183,78 +192,246 @@
     split?: boolean;
   }
 
+  /** The tail of the one-at-a-time queue everything that changes the view runs on. */
+  let queue: Promise<void> = Promise.resolve();
+  /** Transitions waiting or running. The editor's mode keys are ignored meanwhile. */
+  let moving = 0;
+
+  function enqueue(job: () => Promise<void>): Promise<void> {
+    queue = queue.then(job).catch((error: unknown) => say(reason(error), true));
+    return queue;
+  }
+
   /**
-   * Opens a document in a tab, or reveals the tab it is already in.
+   * A change of what is showing: another document, tab or folder, a close, a
+   * Save As. One at a time, because each may wait on a dialog. A job must not
+   * start another transition and await it: it would wait for itself.
+   */
+  async function transition(job: () => Promise<void>): Promise<void> {
+    moving += 1;
+    try {
+      await enqueue(job);
+    } finally {
+      moving -= 1;
+    }
+  }
+
+  /**
+   * Re-renders the open document from disk. Behind any transition, and dropped
+   * if the document changed meanwhile: asking for a path no longer showing
+   * would also move Rust's asset root back to its folder.
+   */
+  function reload(after?: () => void): Promise<void> {
+    const path = doc?.path;
+    return enqueue(async () => {
+      if (path === undefined || doc?.path !== path) return;
+      let next: OpenedDocument;
+      try {
+        next = await openDocument(path);
+      } catch {
+        // Moved or unreadable between two reads. What is on screen, and any
+        // text in the editor, is still the best there is.
+        return;
+      }
+      if (doc?.path !== path) return;
+      await show(next);
+      after?.();
+    });
+  }
+
+  /**
+   * Leaves the editor, asking about unsaved text. Answers the mode that was
+   * left, or `null` to stay put.
+   *
+   * **Before any call that can move Rust's asset root.** Once it points at the
+   * next file's folder, a save of this one is refused.
+   */
+  async function release(): Promise<EditMode | null> {
+    return edit ? edit.release() : 'read';
+  }
+
+  /**
+   * Puts the document `load` returns in front, in its own tab or the one it
+   * already has. `same` says it is the one showing, which needs no release.
    *
    * The document is read before the tab is recorded, so a file that cannot be
    * opened does not leave a tab behind pointing at it.
    */
-  async function openInTab(path: string, options: OpenOptions = {}): Promise<void> {
+  async function replaceView(
+    same: boolean,
+    load: () => Promise<OpenedDocument>,
+    options: OpenOptions = {},
+  ): Promise<void> {
+    const left = doc === null ? 0 : visibleLine();
+    let resume: EditMode = 'read';
+    if (!same) {
+      const was = await release();
+      if (was === null) return;
+      resume = was;
+    }
+
     let opened: OpenedDocument;
     try {
-      opened = await openDocument(path);
+      opened = await load();
     } catch (error) {
       say(reason(error), true);
+      if (resume !== 'read') await edit?.setMode(resume);
       return;
     }
 
+    // A vault-relative path can name another file once the vault has changed.
+    if (same && doc?.path !== opened.path) {
+      const was = await release();
+      if (was === null) return;
+      resume = was;
+    }
+
     const line = options.line ?? 0;
-    tabState = openTab(rememberLine(tabState, doc === null ? 0 : visibleLine()), {
+    tabState = openTab(rememberLine(tabState, left), {
       path: opened.path,
       title: opened.title,
       line,
+      scratch: opened.scratch,
     });
 
-    await show(opened);
+    await show(opened, options.split ? 'split' : resume);
+    edit?.resync();
     revealAfterPaint(line);
-    if (options.split) await edit?.setMode('split');
   }
 
-  /** Shows the tab at `index`, remembering where the reader was in this one. */
-  async function switchTo(index: number): Promise<void> {
-    if (index === tabState.active) return;
+  /** Opens a document in a tab, or reveals the tab it is already in. */
+  function openInTab(path: string): Promise<void> {
+    return transition(() => replaceView(doc?.path === path, () => openDocument(path)));
+  }
+
+  /** A new temporary note, in the split editor with the caret in it. */
+  function newNote(): Promise<void> {
+    return transition(async () => {
+      await replaceView(false, async () => openDocument(await newScratch()), { split: true });
+      document.querySelector<HTMLElement>('#editor .cm-content')?.focus();
+    });
+  }
+
+  /** Shows the tab for `path`, remembering where the reader was in this one. */
+  async function switchTo(path: string | undefined): Promise<void> {
+    if (path === undefined || (doc?.path === path && activeTab(tabState)?.path === path)) return;
+    const left = visibleLine();
+    const resume = await release();
+    if (resume === null) return;
+
+    const index = indexOfPath(tabState, path);
     const next = tabState.tabs[index];
     if (next === undefined) return;
-
-    tabState = activateTab(rememberLine(tabState, visibleLine()), index);
+    tabState = activateTab(rememberLine(tabState, left), index);
     try {
-      await show(await openDocument(next.path));
+      await show(await openDocument(path), resume);
     } catch (error) {
       // The file moved or was deleted while the tab was open. Close it rather
       // than leave a tab that cannot be shown.
       say(reason(error), true);
       tabState = closeTab(tabState, index);
-      void showActive();
+      await showActive(resume);
       return;
     }
     revealAfterPaint(next.line);
   }
 
-  /** Closes a tab, and shows whatever takes over. */
-  async function closeAt(index: number): Promise<void> {
+  /** Closes the tab at `index`, asking first about anything unsaved. */
+  function closeAt(index: number): void {
+    const path = tabState.tabs[index]?.path;
+    if (path !== undefined) void transition(() => unsaved.closeTab(path));
+  }
+
+  /**
+   * Takes a tab off the strip, and shows whatever takes over. Whatever had to
+   * be asked has been by now, so the editor goes **without writing**: after
+   * Don't save its file no longer exists.
+   */
+  async function drop(path: string, resume: EditMode): Promise<void> {
+    const index = indexOfPath(tabState, path);
+    if (index === -1) return;
     const wasActive = index === tabState.active;
+    if (wasActive) await edit?.destroy();
     tabState = closeTab(tabState, index);
-    if (wasActive) await showActive();
+    if (wasActive) await showActive(resume);
+  }
+
+  function clearView(): void {
+    const root = document.getElementById('doc');
+    if (root) root.innerHTML = '';
+    doc = null;
+    document.title = 'Marklet';
   }
 
   /** Renders whatever the strip now says is active, or clears the view. */
-  async function showActive(): Promise<void> {
+  async function showActive(resume: EditMode): Promise<void> {
     const active = activeTab(tabState);
     if (active === null) {
-      const root = document.getElementById('doc');
-      if (root) root.innerHTML = '';
-      doc = null;
-      document.title = 'Marklet';
-      await edit?.setMode('read');
+      clearView();
       return;
     }
     try {
-      await show(await openDocument(active.path));
+      await show(await openDocument(active.path), resume);
       revealAfterPaint(active.line);
     } catch (error) {
       say(reason(error), true);
+      // Not the old markup: it belongs to a tab that is no longer showing.
+      clearView();
     }
   }
+
+  /** A folder becomes the vault. */
+  async function adoptFolder(path: string): Promise<void> {
+    // Stays in reading mode: the new vault may not contain the open file, and
+    // an editor on it could then no longer save.
+    if ((await release()) === null) return;
+    vaultPath = path;
+    panel = 'explorer';
+  }
+
+  /** Unsaved text, when a tab or the window is asked to go. */
+  const unsaved = createUnsaved({
+    tabs: () => tabState,
+    editor: {
+      mode: () => edit?.mode() ?? 'read',
+      dirty: () => edit?.dirty() ?? false,
+      save: async () => (edit ? edit.save() : true),
+      release,
+      retarget: async (path, source) => edit?.retarget(path, source),
+    },
+    readSource,
+    saveScratchAs,
+    discardScratch,
+    askUnsaved,
+    openDocument,
+    adopt: async (from, opened) => {
+      tabState = retargetTab(tabState, from, { path: opened.path, title: opened.title });
+      // `show` assigns `doc` before its first await, so the two move together.
+      await show(opened);
+      edit?.resync();
+    },
+    retargetRecord: (from, to) => {
+      tabState = retargetTab(tabState, from, { path: to, title: fileName(to) });
+      if (doc?.path === from) doc = { ...doc, path: to, title: fileName(to), scratch: false };
+    },
+    drop,
+    destroyWindow: closeWindow,
+    transition,
+    fail: (error) => say(reason(error), true),
+  });
+
+  /** The `close-requested` listener is in place, so the guard may be armed. */
+  let closeListening = $state(false);
+  /**
+   * Armed only while closing could lose or strand something — unsaved text, or
+   * a temporary note, empty ones included so they get deleted. A frontend that
+   * never booted therefore never traps the window.
+   */
+  const guardClose = $derived(dirty || tabState.tabs.some((t) => t.scratch === true));
+  $effect(() => {
+    const on = guardClose;
+    if (closeListening) void setCloseGuard(on).catch((error: unknown) => say(reason(error), true));
+  });
 
   /**
    * Restores a reading position once the new document has settled.
@@ -268,18 +445,15 @@
     requestAnimationFrame(() => requestAnimationFrame(() => revealLine(line)));
   }
 
-  async function show(next: OpenedDocument) {
+  /**
+   * Renders `next`. A different file must find no editor open — the session
+   * splices into the file it was built on — so the caller has been through
+   * {@link release}, and `resume` is the mode to build a new one in. The same
+   * file (a save, a watcher event) rebuilds nothing.
+   */
+  async function show(next: OpenedDocument, resume: EditMode = 'read') {
     const root = document.getElementById('doc');
     if (!root) return;
-
-    // A different file while an editor is open: the session was constructed
-    // with the old file's text and splices into the old file's path, so
-    // leaving it in place would edit the document nobody is looking at. The
-    // round trip through `read` flushes what is pending and re-reads the new
-    // source; same file — a save, a watcher event — rebuilds nothing.
-    const switched = doc !== null && doc.path !== next.path;
-    const resume = switched && mode !== 'read' ? mode : null;
-    if (resume) await edit?.setMode('read');
 
     setDocument(root, next);
     doc = next;
@@ -289,7 +463,7 @@
     await enrich(root);
     addCopyButtons(root);
 
-    if (resume) await edit?.setMode(resume);
+    if (resume !== 'read') await edit?.setMode(resume);
 
     // Not awaited: it may walk the whole folder, and the document is already
     // on screen. It re-renders when it has something better to say.
@@ -329,16 +503,17 @@
     const line = Number(item.dataset.l);
     if (!Number.isInteger(line)) return true;
 
+    const { path, scratch } = doc;
     try {
-      const source = await readSource(doc.path);
+      const source = await readSource(path);
       const change = toggleTask(source, line);
       if (change === null) {
         say('That line changed on disk — reload the document', true);
         return true;
       }
-      await spliceRange(doc.path, change.start, change.end, change.replacement, utf8Length(source));
-      say(`Saved ${fileName(doc.path)}`);
-      await show(await openDocument(doc.path));
+      await spliceRange(path, change.start, change.end, change.replacement, utf8Length(source));
+      if (!scratch) say(`Saved ${fileName(path)}`);
+      await reload();
     } catch (error) {
       say(reason(error), true);
     }
@@ -535,7 +710,8 @@
    * work, and until this button is pressed nobody has asked for it.
    */
   function showExplorer(): void {
-    if (vaultPath === null && doc) vaultPath = folderOf(doc.path);
+    // Not a temporary note's folder: that is Marklet's own, not a place to browse.
+    if (vaultPath === null && doc && !doc.scratch) vaultPath = folderOf(doc.path);
     panel = 'explorer';
   }
 
@@ -557,12 +733,7 @@
    */
   async function adoptVault(): Promise<void> {
     if (doc === null || doc.rel !== null) return;
-    try {
-      await show(await openDocument(doc.path));
-    } catch {
-      // The file moved between the two reads. What is on screen is still the
-      // document; it just stays outside the vault's idea of itself.
-    }
+    await reload();
   }
 
   /**
@@ -578,25 +749,16 @@
    * the second lets layout settle so the anchor positions being read are the
    * ones that will be on screen.
    */
-  async function openFromSidebar(path: string, options: OpenOptions = {}): Promise<void> {
-    let opened: OpenedDocument;
-    try {
-      opened = (await openNote(path)) as OpenedDocument;
-    } catch (error) {
-      say(reason(error), true);
-      return;
-    }
-
-    const line = options.line ?? 0;
-    tabState = openTab(rememberLine(tabState, doc === null ? 0 : visibleLine()), {
-      path: opened.path,
-      title: opened.title,
-      line,
-    });
-
-    await show(opened);
-    revealAfterPaint(line);
-    if (options.split) await edit?.setMode('split');
+  function openFromSidebar(path: string, options: OpenOptions = {}): Promise<void> {
+    // `path` is vault-relative, so it is compared with `rel`: asking Rust to
+    // open it just to find out would already be too late.
+    return transition(() =>
+      replaceView(
+        doc?.rel === path,
+        async () => (await openNote(path)) as OpenedDocument,
+        options,
+      ),
+    );
   }
 
   /**
@@ -666,14 +828,7 @@
     if (!doc || !root || root.querySelector('a.wikilink.unresolved') === null) return;
 
     const line = visibleLine();
-    try {
-      await show(await openDocument(doc.path));
-    } catch {
-      // The file moved or became unreadable between the two reads. What is on
-      // screen is still the document; only its links stay unresolved.
-      return;
-    }
-    requestAnimationFrame(() => requestAnimationFrame(() => scrollToLine(line)));
+    await reload(() => requestAnimationFrame(() => requestAnimationFrame(() => scrollToLine(line))));
   }
 
   /**
@@ -691,8 +846,17 @@
     }
   }
 
-  /** The Save button. `Ctrl+S` goes through the editor's own key handler. */
+  /**
+   * The Save button, and `Ctrl+S` on a temporary note; for any other document
+   * `Ctrl+S` goes through the editor's own key handler. A temporary note asks
+   * where to go even in reading mode or with nothing typed since.
+   */
   function saveNow(): void {
+    if (doc?.scratch) {
+      const { path } = doc;
+      if (moving === 0) void transition(async () => void (await unsaved.saveScratch(path)));
+      return;
+    }
     if (!edit?.dirty()) {
       say('Nothing to save');
       return;
@@ -707,7 +871,7 @@
 
   /** The top-right split toggle. `F3` does the same thing. */
   function toggleSplit(): void {
-    void edit?.setMode(mode === 'split' ? 'read' : 'split');
+    if (moving === 0) void edit?.setMode(mode === 'split' ? 'read' : 'split');
   }
 
   /**
@@ -721,7 +885,7 @@
    * exists and already holds the other half of the pair.
    */
   function toggleLive(): void {
-    void edit?.setMode(mode === 'live' ? 'read' : 'live');
+    if (moving === 0) void edit?.setMode(mode === 'live' ? 'read' : 'live');
   }
 
   /**
@@ -804,30 +968,13 @@
   let dragging = $state(false);
 
   /** Nothing was opened: ask the OS for a file, or for a folder to browse. */
-  async function openFromDialog(kind: 'file' | 'folder'): Promise<void> {
-    try {
+  function openFromDialog(kind: 'file' | 'folder'): Promise<void> {
+    return transition(async () => {
       const picked = kind === 'file' ? await pickFile() : await pickFolder();
       if (picked === null) return; // cancelled, which is a normal answer
-      if (kind === 'folder') {
-        vaultPath = picked;
-        panel = 'explorer';
-      } else {
-        await openInTab(picked);
-      }
-    } catch (error) {
-      say(reason(error), true);
-    }
-  }
-
-  /** Nothing was opened: ask the OS where a new note goes, create it, open it. */
-  async function newFromDialog(): Promise<void> {
-    try {
-      const made = await newNoteDialog();
-      if (made === null) return; // cancelled
-      await openInTab(made, { split: true });
-    } catch (error) {
-      say(reason(error), true);
-    }
+      if (kind === 'folder') await adoptFolder(picked);
+      else await replaceView(doc?.path === picked, () => openDocument(picked));
+    });
   }
 
   /**
@@ -842,13 +989,19 @@
 
     if (event.key.toLowerCase() === 'w' && !event.shiftKey) {
       event.preventDefault();
-      if (tabState.active !== -1) void closeAt(tabState.active);
+      closeAt(tabState.active);
       return true;
     }
     if (event.key === 'Tab') {
       event.preventDefault();
-      const next = cycle(tabState, event.shiftKey ? -1 : 1);
-      void switchTo(next.active);
+      const delta = event.shiftKey ? -1 : 1;
+      // Worked out inside the job: two quick presses move two tabs.
+      void transition(() => switchTo(activeTab(cycle(tabState, delta))?.path));
+      return true;
+    }
+    if (event.key.toLowerCase() === 'n' && !event.shiftKey) {
+      event.preventDefault();
+      void newNote();
       return true;
     }
     if (event.key.toLowerCase() === 'o') {
@@ -861,11 +1014,19 @@
     }
     if (event.shiftKey && event.key.toLowerCase() === 't') {
       event.preventDefault();
-      const back = popClosed(tabState);
-      if (back !== null) {
-        tabState = back.state;
-        void openInTab(back.tab.path, { line: back.tab.line });
-      }
+      void transition(async () => {
+        const back = popClosed(tabState);
+        if (back === null) return;
+        await replaceView(
+          doc?.path === back.tab.path,
+          () => {
+            // Off the history only now: a cancelled switch keeps the entry.
+            tabState = popClosed(tabState)?.state ?? tabState;
+            return openDocument(back.tab.path);
+          },
+          { line: back.tab.line },
+        );
+      });
       return true;
     }
     return false;
@@ -880,7 +1041,18 @@
       void toggleShortcuts();
       return;
     }
+    const intent = editShortcut(event);
+    // The editor these keys mean may be gone in a moment.
+    if (moving > 0 && (intent === 'read' || intent === 'live' || intent === 'split')) {
+      event.preventDefault();
+      return;
+    }
     if (tabShortcut(event)) return;
+    if (intent === 'save' && doc?.scratch) {
+      event.preventDefault();
+      saveNow();
+      return;
+    }
     if (edit?.handleKey(event)) return;
     exportShortcut(event);
   }
@@ -893,6 +1065,10 @@
         path: () => doc?.path ?? null,
         readSource: () => readSource(doc?.path ?? ''),
         revealInEditor: async (line, column) => {
+          if (doc?.scratch) {
+            say('Save the note first to open it in your editor', true);
+            return;
+          }
           say(`Opened in ${await revealInEditor(doc?.path ?? '', line, column)}`);
         },
         savePastedImage: (bytes, ext) => savePastedImage(doc?.path ?? '', bytes, ext),
@@ -906,29 +1082,20 @@
         // re-rendered only by luck of ordering. This is the deterministic
         // path — the save has returned, so the bytes are on disk.
         onSaved: () => {
-          say(`Saved ${fileName(doc?.path ?? '')}`);
-          if (!doc || mode === 'read') return;
-          void openDocument(doc.path)
-            .then(async (next) => {
-              await show(next);
-              // New DOM, so the split columns' line map is stale until it is
-              // measured again.
-              edit?.resync();
-            })
-            .catch(() => {
-              // The editor still holds the text and the file is already
-              // written; a stale preview is not worth a dialog over it.
-            });
+          // A temporary note is not saved anywhere the reader chose yet.
+          if (!doc?.scratch) say(`Saved ${fileName(doc?.path ?? '')}`);
+          if (mode === 'read') return;
+          // New DOM, so the split columns' line map is stale until it is
+          // measured again.
+          void reload(() => edit?.resync());
         },
         onDirty: (next) => {
           dirty = next;
         },
-        // Leaving the editor never writes by itself. Asked, in the one place
-        // where a reader could otherwise lose work without noticing.
-        confirmSave: () =>
-          window.confirm(
-            'You have unsaved changes.\n\nOK saves them; Cancel discards them.',
-          ),
+        // Leaving the editor never writes a user's file by itself. A temporary
+        // note's file is Marklet's own, so that one is written without asking.
+        confirmSave: async () =>
+          doc?.scratch ? 'save' : askUnsaved('tab', [fileName(doc?.path ?? '')], []),
         onMode: (next) => {
           mode = next;
         },
@@ -949,35 +1116,33 @@
     void (async () => {
       const { listen } = await import('@tauri-apps/api/event');
 
+      // First, and only then may the guard be armed: a guarded window with
+      // nobody listening could not be closed.
+      unlisten.push(await listen('close-requested', () => unsaved.closeWindow()));
+      closeListening = true;
+
       // The file changed on disk. Re-read rather than patch: the renderer is
       // fast enough that diffing would be more code for less certainty.
       unlisten.push(
-        await listen('file-changed', async () => {
-          if (!doc) return;
-          await show(await openDocument(doc.path));
-          // The preview is a new DOM tree, so the split columns' line map is
-          // stale until it is measured again. Harmless in read mode.
-          edit?.resync();
-        }),
+        // The preview is a new DOM tree, so the split columns' line map is
+        // stale until it is measured again. Harmless in read mode.
+        await listen('file-changed', () => reload(() => edit?.resync())),
       );
 
       // A second launch forwarded its path here instead of starting another
       // process, which is what `tauri-plugin-single-instance` buys us.
       unlisten.push(
-        await listen<string>('open-file', async (event) => {
-          // A second launch forwarded a path here. It becomes a tab, in front,
-          // because the user asked for that file just now.
-          await openInTab(event.payload);
-        }),
+        // A second launch forwarded a path here. It becomes a tab, in front,
+        // because the user asked for that file just now.
+        await listen<string>('open-file', (event) => openInTab(event.payload)),
         // The same, for a folder. Rust decides which of the two it was —
         // this side cannot ask whether a path is a directory — and a folder
         // is adopted exactly as the picker adopts one. It used to arrive as
         // `open-file` and fail as an unreadable document, so Explorer's
         // "Open folder as Vault" worked only when Marklet was closed.
-        await listen<string>('open-folder', (event) => {
-          vaultPath = event.payload;
-          panel = 'explorer';
-        }),
+        await listen<string>('open-folder', (event) =>
+          transition(() => adoptFolder(event.payload)),
+        ),
       );
     })();
 
@@ -1031,7 +1196,7 @@
             <button type="button" class="secondary" onclick={() => void openFromDialog('file')}>
               Open a file…
             </button>
-            <button type="button" class="secondary" onclick={() => void newFromDialog()}>
+            <button type="button" class="secondary" onclick={() => void newNote()}>
               New file…
             </button>
           </div>
@@ -1045,7 +1210,7 @@
 
 <!-- Floating, bottom-right, and owning its own open state: settings is not a
      view of the document the way the explorer and the outline are. -->
-<SettingsPanel />
+<SettingsPanel beforeInstall={() => unsaved.beforeQuit()} />
 
 {#if sheetOpen && sheet}
   {@const Sheet = sheet}
@@ -1055,8 +1220,11 @@
 <TabBar
   tabs={tabState.tabs}
   active={tabState.active}
-  onselect={(i) => void switchTo(i)}
-  onclose={(i) => void closeAt(i)}
+  onselect={(i) => {
+    const path = tabState.tabs[i]?.path;
+    void transition(() => switchTo(path));
+  }}
+  onclose={closeAt}
 />
 
 {#if doc}
@@ -1124,14 +1292,19 @@
       <span>Copy</span>
     </button>
 
-    <!-- Editing only. Lit while the buffer holds changes the file does not —
+    <!-- Editing, or a temporary note in any mode. Lit while the buffer holds
+         changes the file does not, and for as long as a note is temporary —
          by fill, the rule the other toggles follow. -->
-    {#if mode !== 'read'}
+    {#if mode !== 'read' || doc.scratch}
       <button
         type="button"
         class="action"
-        class:on={dirty}
-        aria-label={dirty ? 'Save — there are unsaved changes' : 'Save — nothing to save'}
+        class:on={dirty || doc.scratch}
+        aria-label={doc.scratch
+          ? 'Save — this temporary note has not been saved yet'
+          : dirty
+            ? 'Save — there are unsaved changes'
+            : 'Save — nothing to save'}
         title="Save (Ctrl+S)"
         onclick={saveNow}
       >
@@ -1198,7 +1371,7 @@
       <button type="button" class="secondary" onclick={() => void openFromDialog('folder')}>
         Open folder…
       </button>
-      <button type="button" class="secondary" onclick={() => void newFromDialog()}>
+      <button type="button" class="secondary" onclick={() => void newNote()}>
         New file…
       </button>
     </div>
