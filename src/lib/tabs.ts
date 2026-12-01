@@ -30,6 +30,8 @@ export interface Tab {
    * to be the metrics before it.
    */
   line: number;
+  /** A temporary note: its only file is one Marklet made and will delete. */
+  scratch?: boolean;
 }
 
 /** The tab strip: every open document, and which one is showing. */
@@ -110,7 +112,8 @@ export function closeTab(state: TabState, index: number): TabState {
   const gone = state.tabs[index];
   if (gone === undefined) return state;
 
-  const closed = [...state.closed, gone].slice(-CLOSED_CAP);
+  // A closed temporary note has no file left to reopen.
+  const closed = gone.scratch ? state.closed : [...state.closed, gone].slice(-CLOSED_CAP);
   const wasActive = state.tabs[state.active] ?? null;
   const tabs = state.tabs.filter((_, i) => i !== index);
 
@@ -122,6 +125,28 @@ export function closeTab(state: TabState, index: number): TabState {
     return { tabs, active: tabs.indexOf(wasActive), closed };
   }
   return { tabs, active: Math.min(index, tabs.length - 1), closed };
+}
+
+/**
+ * Points the tab on `from` at the file it was saved to. It keeps its place and
+ * its reading position and stops being temporary; any other tab already on
+ * that file goes, because there is never more than one per file.
+ */
+export function retargetTab(
+  state: TabState,
+  from: string,
+  to: { path: string; title: string },
+): TabState {
+  const moving = state.tabs[indexOfPath(state, from)];
+  if (moving === undefined) return state;
+
+  const moved: Tab = { ...moving, ...to, scratch: false };
+  const showing = state.tabs[state.active];
+  const kept = state.tabs.filter((t) => t === moving || t.path !== to.path);
+  const tabs = kept.map((t) => (t === moving ? moved : t));
+  const at = showing === undefined ? -1 : kept.indexOf(showing);
+  // The tab being read was the dropped duplicate: the moved one is that file.
+  return { ...state, tabs, active: showing !== undefined && at === -1 ? kept.indexOf(moving) : at };
 }
 
 /**

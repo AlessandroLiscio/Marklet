@@ -12,6 +12,20 @@ lightweight care about that number, and publishing it keeps us honest.
 
 ## [Unreleased]
 
+### Added
+
+- **Temporary notes: start writing first, name the file later.** *New file…* on the start screen and in the empty explorer, and the new `Ctrl+N` anywhere, open an empty note in the split editor at once. The first `Ctrl+S` or *Save* asks where it goes (`Untitled.md` is filled in); the note moves there with any images pasted into it, and the tab and the editor carry on with the new file. Cancel keeps the note and its text. Until it is saved, `F4` asks you to save it first.
+
+- **Nothing unsaved closes without a question.** Closing a temporary note that has text asks *Save*, *Don't save* or *Cancel*; an empty one just closes. Closing the window with unsaved text anywhere asks *Save all*, *Discard and close* or *Cancel*, and cancelling any of the save dialogs that follow keeps the window open. In the full edition the same question comes before an update restarts the app.
+
+### Changed
+
+- **Right-clicking a folder in the explorer still names the new file first;** only the two *New file…* buttons open a temporary note. Opening a folder while editing now returns to reading, after asking about unsaved changes.
+
+### Fixed
+
+- **Unsaved edits are no longer written, or lost, without asking.** Closing a tab, switching tabs, opening another file or folder and leaving the editor saved your changes to the file whatever you meant, because the question was never really asked; closing the window dropped them. And with no folder open, switching to a file in another folder could throw the edits away. Each of these now asks *Save*, *Don't save* or *Cancel* before anything else happens, and a save that fails keeps the editor and your text.
+
 ## [0.1.6] — 2026-11-12
 
 A fix for task lists whose items are separated by blank lines. The workflow actions behind the release build are updated too.

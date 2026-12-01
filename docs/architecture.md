@@ -130,6 +130,8 @@ process that can reach the filesystem. Four layers, each assuming the others mig
 3. **The `marklet://` protocol canonicalizes** and rejects any path outside the document's
    directory or the vault root. Validation happens *after* canonicalization — checking a raw
    string for `..` first is a bypass waiting to happen.
+
+   One route sits beside that root: `__marklet_scratch__/` serves the temporary notes folder (`<temp dir>/marklet-scratch`), so a note's pasted images render without the note ever moving the root. It is narrower than the main route: images only, no link even one that stays inside, and the same canonicalize-then-contain check.
 4. **The capabilities file grants the frontend nothing** — no fs, no shell, no http. Every
    privileged action is a named, validated `#[tauri::command]`. An injected script can only
    call what the UI can call.

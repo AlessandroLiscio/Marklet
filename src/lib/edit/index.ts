@@ -96,10 +96,11 @@ export interface EditWiring {
   /** Called when the buffer gains or loses unsaved changes. */
   onDirty?: (dirty: boolean) => void;
   /**
-   * Asked when the editor is about to close with unsaved changes. `true`
-   * saves them, `false` throws them away. Never silently either.
+   * Asked when the editor is about to close with unsaved changes. `save` and
+   * `discard` are acted on; anything else — `cancel`, a failed dialog, no
+   * wiring at all — keeps the editor and the buffer.
    */
-  confirmSave?: () => boolean;
+  confirmSave?: () => Promise<'save' | 'discard' | 'cancel'>;
   /** Called when something the user should hear about went wrong. */
   onError?: (message: string) => void;
   /** Called whenever the mode changes, for the chrome to reflect it. */
@@ -110,17 +111,27 @@ export interface EditController {
   mode(): EditMode;
   /** Whether the editor holds changes the file does not. */
   dirty(): boolean;
-  /** Writes the buffer to the file. A no-op outside an editing mode. */
-  save(): Promise<void>;
+  /** Writes the buffer to the file, `false` if that failed. A no-op outside an editing mode. */
+  save(): Promise<boolean>;
   /** Handle a `keydown`. Returns `true` when it consumed the event. */
   handleKey(event: KeyboardEvent): boolean;
-  setMode(mode: EditMode): Promise<void>;
+  /** `false` when the mode was not reached: the reader cancelled, or a save failed. */
+  setMode(mode: EditMode): Promise<boolean>;
+  /**
+   * Leaves the editor ahead of showing something else, and answers with the
+   * mode that was left so the next document can resume it. `null` means stay:
+   * the editor, its buffer and the current document must be left alone.
+   */
+  release(): Promise<EditMode | null>;
+  /** The open file moved. See `Session.retarget`. */
+  retarget(path: string, source?: string): Promise<void>;
   /** Applies a toolbar button to the editor's selection. A no-op outside an editing mode. */
   format(kind: FormatKind): void;
   /** Inserts a table of `cols` columns and `rows` rows (header included). A no-op outside an editing mode. */
   insertTable(cols: number, rows: number): void;
   /** Re-aligns the split columns after the preview was re-rendered. */
   resync(): void;
+  /** Tears the editor down. Never asks and never writes. */
   destroy(): Promise<void>;
 }
 
@@ -136,7 +147,7 @@ export function createEditController(wiring: EditWiring): EditController {
   let link: ScrollLink | null = null;
   let host: HTMLElement | null = null;
   /** Serializes mode changes: F2 and F3 pressed in the same frame must queue. */
-  let queue: Promise<void> = Promise.resolve();
+  let queue: Promise<unknown> = Promise.resolve();
 
   function announce(): void {
     wiring.onMode?.(mode);
@@ -148,9 +159,9 @@ export function createEditController(wiring: EditWiring): EditController {
     if (mode !== 'read') body.classList.add(BODY_CLASS[mode]);
   }
 
-  async function enter(next: Exclude<EditMode, 'read'>): Promise<void> {
+  async function enter(next: Exclude<EditMode, 'read'>): Promise<boolean> {
     const path = wiring.path();
-    if (path === null) return;
+    if (path === null) return false;
 
     // Already editing: switching between F2 and F3 is a decoration toggle and
     // a class swap, never a rebuild. Rebuilding would drop undo history and
@@ -169,7 +180,7 @@ export function createEditController(wiring: EditWiring): EditController {
         link = null;
       }
       announce();
-      return;
+      return true;
     }
 
     // Anchored to the nearest `data-l`, never a pixel offset — the same rule
@@ -211,9 +222,35 @@ export function createEditController(wiring: EditWiring): EditController {
     mode = next;
     applyBodyClass();
     announce();
+    return true;
   }
 
-  async function leave(): Promise<void> {
+  /**
+   * Whether the editor may close. Leaving never writes on its own: with
+   * unsaved changes the reader is asked; without, nothing is touched.
+   */
+  async function mayClose(open: Session): Promise<boolean> {
+    if (!open.isDirty()) return true;
+    let answer: unknown;
+    try {
+      answer = await wiring.confirmSave?.();
+    } catch {
+      // Said out loud: otherwise Escape would just seem to do nothing.
+      wiring.onError?.('could not ask about the unsaved changes, so the editor stays open');
+      return false;
+    }
+    if (answer === 'discard') return true;
+    // Still dirty after a save that worked: something was typed meanwhile.
+    return answer === 'save' && (await open.flush()) && !open.isDirty();
+  }
+
+  async function leave(): Promise<boolean> {
+    if (session !== null && !(await mayClose(session))) return false;
+    teardown();
+    return true;
+  }
+
+  function teardown(): void {
     if (session === null) {
       mode = 'read';
       applyBodyClass();
@@ -222,9 +259,6 @@ export function createEditController(wiring: EditWiring): EditController {
     }
 
     const line = session.topLine();
-    // Leaving never writes on its own. With unsaved changes the reader is
-    // asked; without, nothing is touched.
-    if (session.isDirty() && (wiring.confirmSave?.() ?? true)) await session.flush();
     wiring.onDirty?.(false);
 
     link?.destroy();
@@ -249,22 +283,32 @@ export function createEditController(wiring: EditWiring): EditController {
     if (path === null || !wiring.revealInEditor) return;
 
     const at = session?.cursor() ?? { line: visibleLine() || 1, column: 1 };
-    await session?.flush();
+    // The other editor reads the file: opening it over a failed save would show stale text.
+    if (session !== null && !(await session.flush())) return;
     await wiring.revealInEditor(at.line, at.column);
   }
 
-  function run(job: () => Promise<void>): Promise<void> {
-    queue = queue.then(job).catch((error: unknown) => {
+  /** Queues `job`; one that throws is reported and answers `failed`. */
+  function run<T>(job: () => T | Promise<T>, failed: T): Promise<T> {
+    const done = queue.then(job).catch((error: unknown) => {
       wiring.onError?.(error instanceof Error ? error.message : 'the editor could not open');
+      return failed;
     });
-    return queue;
+    queue = done;
+    return done;
   }
 
   return {
     mode: () => mode,
     dirty: () => session?.isDirty() ?? false,
-    save: () => run(async () => void (await session?.flush())),
-    format: (kind) => session?.format(kind),
+    save: () => run(async () => (await session?.flush()) ?? true, false),
+    release: () =>
+      run<EditMode | null>(async () => {
+        const was = mode;
+        return (await leave()) ? was : null;
+      }, null),
+    retarget: (path, source) => run(async () => session?.retarget(path, source), undefined),
+    format:(kind) => session?.format(kind),
     insertTable: (cols, rows) => session?.insertTable(cols, rows),
 
     handleKey(event) {
@@ -281,7 +325,7 @@ export function createEditController(wiring: EditWiring): EditController {
 
       if (intent === 'external') {
         event.preventDefault();
-        void run(external);
+        void run(external, undefined);
         return true;
       }
 
@@ -295,7 +339,7 @@ export function createEditController(wiring: EditWiring): EditController {
     },
 
     setMode(next) {
-      return run(() => (next === 'read' ? leave() : enter(next)));
+      return run(() => (next === 'read' ? leave() : enter(next)), false);
     },
 
     resync() {
@@ -303,7 +347,7 @@ export function createEditController(wiring: EditWiring): EditController {
     },
 
     destroy() {
-      return run(leave);
+      return run(teardown, undefined);
     },
   };
 }

@@ -32,7 +32,9 @@ open_vault         close_vault        scan_vault
 index_vault        search_vault       resolve_wikilink
 backlinks_for      export_pdf         export_html
 save_pasted_image  reveal_in_editor   open_in_new_window
-pick_image
+pick_image         new_scratch        save_scratch_as
+discard_scratch    ask_unsaved        set_close_guard
+close_window
 ```
 
 Frontend wrappers live in `src/lib/ipc.ts`, one typed function per command, and nothing
@@ -153,11 +155,31 @@ Two functions guard every path that arrives from the frontend, and they live in 
 - `ipc.rs` guards command arguments.
 
 Both canonicalize, then verify the result is inside the current document's directory or the
-open vault root. `..` traversal returns `Denied`, not a silent empty result. There is a test
+open vault root (temporary notes are the one addition, below). `..` traversal returns `Denied`, not a silent empty result. There is a test
 asserting `../../etc/passwd` is rejected.
 
 Validation happens **after** canonicalization. Checking a raw string for `..` before
 resolving symlinks is a bypass waiting to happen.
+
+## Temporary notes — the one write path outside the asset root
+
+```rust
+new_scratch()                                            -> String          // canonical path
+save_scratch_as(path: String, open: Vec<String>)         -> Option<String>  // None: cancelled
+discard_scratch(path: String, only_if_empty: bool)       -> bool            // deleted?
+ask_unsaved(kind: "tab"|"window", names: Vec<String>,
+            scratch_paths: Vec<String>)                  -> "save"|"discard"|"cancel"
+set_close_guard(on: bool)
+close_window()
+```
+
+A temporary note is `Untitled-N.md` in `<temp dir>/marklet-scratch`, and it **never moves the asset root**: `OpenedDocument.scratch` is `true`, its title is the file name, and its images are served from `marklet://…/__marklet_scratch__/` (images only, no links).
+
+Two sets in `ScratchNotes` decide what may be touched, and only Rust fills them: **issued** (notes `new_scratch` created in this run) and **granted** (the exact files a Save As dialog returned). `resolve_doc` accepts an issued note, a granted file, or anything `resolve_inside` allows, and only `splice_range`, `read_source`, `save_pasted_image` and `pick_image` use it. A grant covers one file, never its folder. Before every read, write, move and delete a note is checked again: the leaf unresolved and a plain file, the folder and its `assets` real directories (on unix also owned by this user, mode 0700). `export_pdf` and `export_html` accept a note as their source only together with a picked `target`, and `reveal_in_editor` refuses one by name, because a vault that holds the temp directory would pass the asset-root check.
+
+The webview never says where a note is saved: `save_scratch_as` takes the dialog's answer, and `open` can only narrow it (an open document is never overwritten). It never deletes a note with text either: `discard_scratch` deletes zero-byte notes only, and a note with text goes when `ask_unsaved` gets the discard answer from its own native dialog, for exactly the `scratch_paths` it was given. Only the two custom button labels count; every other dialog answer is `cancel`.
+
+The close guard is off until the webview arms it. While armed, a close request is held back and `close-requested` is emitted; `close_window` calls `destroy()`, which raises no second request. No capability is needed for any of this.
 
 ## `splice_range` — the write path
 
@@ -182,7 +204,7 @@ Rust to frontend, `kebab-case`:
 ```
 file-changed        vault-scan-progress    vault-scan-done
 search-result       search-done            theme-changed
-open-file           open-folder
+open-file           open-folder            close-requested
 ```
 
 `open-file` and `open-folder` carry the path a second launch forwarded to the running

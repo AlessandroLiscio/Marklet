@@ -59,6 +59,8 @@ export interface OpenedDocument {
   links: Link[];
   frontmatter: unknown | null;
   encoding: Encoding;
+  /** A temporary note made by {@link newScratch} that has not been saved anywhere yet. */
+  scratch: boolean;
 }
 
 /** Mirrors `ipc::IpcError`. */
@@ -386,13 +388,59 @@ export function pickSave(name: string, extension: string): Promise<string | null
   return invoke<string | null>('pick_save', { name, extension });
 }
 
+// ---------------------------------------------------------------------------
+// Temporary notes
+// ---------------------------------------------------------------------------
+
+/** Creates an empty temporary note and answers with its path. */
+export function newScratch(): Promise<string> {
+  return invoke<string>('new_scratch');
+}
+
 /**
- * Asks the OS where a new note should live and creates it, empty. `null` when
- * the user cancels. The path that comes back is absolute and ready for
- * `openNote`; it is for the start screen, where no folder is open yet.
+ * Asks the OS where a temporary note should live and moves it there, images
+ * included. Answers with the new path, or `null` when the user cancels. `open`
+ * lists the open documents: none of them may be the target.
  */
-export function newNoteDialog(): Promise<string | null> {
-  return invoke<string | null>('new_note_dialog');
+export function saveScratchAs(path: string, open: string[]): Promise<string | null> {
+  return invoke<string | null>('save_scratch_as', { path, open });
+}
+
+/**
+ * Deletes a temporary note only if it is empty, and answers whether it did.
+ * A note with text is deleted by {@link askUnsaved} alone, after the prompt.
+ */
+export function discardScratch(path: string, onlyIfEmpty: boolean): Promise<boolean> {
+  return invoke<boolean>('discard_scratch', { path, only_if_empty: onlyIfEmpty });
+}
+
+export type UnsavedKind = 'tab' | 'window';
+export type UnsavedAnswer = 'save' | 'discard' | 'cancel';
+
+/**
+ * The native Save / Don't save / Cancel prompt (Save all / Discard and close /
+ * Cancel for the window). On `discard`, Rust deletes the temporary notes in
+ * `scratchPaths` before answering.
+ *
+ * Never `window.confirm`: the dialog plugin replaces it with an async function,
+ * so every answer reads as truthy.
+ */
+export function askUnsaved(
+  kind: UnsavedKind,
+  names: string[],
+  scratchPaths: string[],
+): Promise<UnsavedAnswer> {
+  return invoke<UnsavedAnswer>('ask_unsaved', { kind, names, scratch_paths: scratchPaths });
+}
+
+/** While on, closing the window raises `close-requested` instead of closing. */
+export function setCloseGuard(on: boolean): Promise<void> {
+  return invoke<void>('set_close_guard', { on });
+}
+
+/** Closes the window for good, guard or no guard. */
+export function closeWindow(): Promise<void> {
+  return invoke<void>('close_window');
 }
 
 /**
