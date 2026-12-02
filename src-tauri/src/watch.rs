@@ -77,7 +77,11 @@ pub fn watch(path: &Path, on_change: impl Fn() + Send + 'static) -> Result<Watch
             // failing for a reason unrelated to "the receiver is gone".
             //
             // Stamped here, when the event arrives, not when the debounce
-            // thread gets round to reading it: see `coalesce`.
+            // thread gets round to reading it: see `coalesce`. This thread
+            // can be late too (before this callback runs, or between the stamp
+            // and the send); no stamp can undo a delivery later than the
+            // window, which costs one extra reload of a whole file, never a
+            // lost one.
             let _ = tx.send(Instant::now());
         }
     })?;
