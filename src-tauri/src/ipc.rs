@@ -673,6 +673,17 @@ fn export_source(
     resolve_inside(root, path)
 }
 
+/// The folder an exported document's images must stay inside: what the image
+/// protocol serves for it, which is the vault root or the document's folder, and
+/// for a temporary note its own scratch folder.
+fn export_root(root: &AssetRoot, notes: &ScratchNotes, resolved: &Path) -> Option<PathBuf> {
+    if notes.means_a_note(resolved) {
+        resolved.parent().map(Path::to_path_buf)
+    } else {
+        root.get()
+    }
+}
+
 /// Said outright rather than left to the asset-root check, which a vault holding
 /// the temp directory would pass.
 fn refuse_in_editor(notes: &ScratchNotes, path: &Path) -> Result<(), IpcError> {
@@ -1650,8 +1661,14 @@ pub fn export_html(
         .and_then(|s| s.to_str())
         .unwrap_or("Marklet document");
 
-    let document =
-        crate::export::html::assemble_standalone(title, &body_html, &extra_css, resolved.parent());
+    let contain = export_root(&root, &notes, &resolved);
+    let document = crate::export::html::assemble_standalone(
+        title,
+        &body_html,
+        &extra_css,
+        resolved.parent(),
+        contain.as_deref(),
+    );
 
     std::fs::write(&target, document).map_err(|e| {
         IpcError::new(
@@ -3115,6 +3132,21 @@ mod scratch_tests {
         // Anything else still has to be under the asset root.
         put(&w.home.join("a.md"), "");
         assert!(export_source(&w.root, &w.notes, &w.home.join("a.md"), true).is_err());
+    }
+
+    #[test]
+    fn an_export_keeps_its_images_inside_what_the_protocol_serves() {
+        let w = world("export-root");
+        let (_, note) = w.note("x");
+        // A temporary note: its own scratch folder, never the asset root.
+        w.root.set(&w.home);
+        assert_eq!(export_root(&w.root, &w.notes, &note), Some(w.scratch()));
+
+        // A document in a vault: the vault root, not the document's folder.
+        fs::create_dir_all(w.home.join("sub")).unwrap();
+        let doc = w.home.join("sub").join("b.md");
+        put(&doc, "");
+        assert_eq!(export_root(&w.root, &w.notes, &doc), Some(w.home.clone()));
     }
 
     #[cfg(unix)]

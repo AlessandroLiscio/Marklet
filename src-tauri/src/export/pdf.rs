@@ -172,10 +172,10 @@ pub mod windows {
             // `print-color-adjust: exact` asks the *page* to keep them; this
             // is the matching engine-level switch.
             settings
-                .SetShouldPrintBackgrounds(true.into())
+                .SetShouldPrintBackgrounds(true)
                 .map_err(|e| PdfError::Windows(format!("SetShouldPrintBackgrounds: {e}")))?;
             settings
-                .SetShouldPrintHeaderAndFooter(false.into())
+                .SetShouldPrintHeaderAndFooter(false)
                 .map_err(|e| PdfError::Windows(format!("SetShouldPrintHeaderAndFooter: {e}")))?;
         }
 
