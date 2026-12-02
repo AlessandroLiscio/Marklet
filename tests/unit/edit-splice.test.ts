@@ -12,7 +12,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { computeSplice, sameText, utf8Length } from '../../src/lib/edit/splice';
+import { computeSplice, fileText, sameText, utf8Length } from '../../src/lib/edit/splice';
 
 /** Applies a splice the way Rust does, over bytes, so the test proves offsets. */
 function applySplice(before: string, splice: { start: number; end: number; replacement: string }) {
@@ -151,5 +151,24 @@ describe('sameText', () => {
   it('compares a CRLF baseline in the form CodeMirror holds it', () => {
     expect(sameText(doc('a\nb\n'), 'a\r\nb\r\n')).toBe(true);
     expect(sameText(doc('a\nc\n'), 'a\r\nb\r\n')).toBe(false);
+  });
+});
+
+describe('fileText', () => {
+  it('converts to CRLF when the baseline is pure CRLF', () => {
+    expect(fileText('a\nb\n', 'x\r\ny\r\n')).toBe('a\r\nb\r\n');
+  });
+
+  it('leaves the text alone for an LF baseline', () => {
+    expect(fileText('a\nb\n', 'x\ny\n')).toBe('a\nb\n');
+  });
+
+  it('leaves the text alone for a mixed baseline or a lone CR', () => {
+    expect(fileText('a\nb\n', 'x\r\ny\n')).toBe('a\nb\n');
+    expect(fileText('a\nb\n', 'x\r\ny\rz\r\n')).toBe('a\nb\n');
+  });
+
+  it('leaves the text alone for an empty baseline', () => {
+    expect(fileText('a\nb\n', '')).toBe('a\nb\n');
   });
 });
