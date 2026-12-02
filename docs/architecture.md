@@ -189,7 +189,13 @@ Local images are inlined on the Rust side in both paths. The webview has no file
 permission and does not grow one to export a file. An image is inlined only when it resolves
 inside the root the image protocol serves (the vault root, else the document's folder, for a
 temporary note its scratch folder; `MD_HTML=1` uses the note's folder), and an absolute, rooted,
-`..`-escaping or link-redirected path is left as a broken link.
+`..`-escaping or link-redirected path is left as a broken link. Only files with an image type are
+inlined, whatever their name. The images the app itself rendered carry its own address
+(`http://marklet.localhost/` on Windows, `marklet://localhost/` elsewhere, plus `__marklet_scratch__/`
+for a temporary note); the export reads those back through the image protocol's own `resolve` (a saved
+document honours the plain route only, a temporary note the scratch route only), cutting the query and
+fragment, and one that does not resolve to an allowed image has its `src` emptied so the alt text shows
+and no app address is left in the file.
 
 ## Search without an index
 

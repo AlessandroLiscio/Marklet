@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::MessageDialogResult;
 
+use crate::export::html::AppImages;
 use crate::platform;
 use crate::protocol::{self, AssetRoot};
 use crate::render::{self, RenderOpts, RenderedDoc};
@@ -156,7 +157,7 @@ fn open_doc(
     // than a degraded one: a single file has no notion of a sibling note.
     let resolver = vault.map(|v| v.resolver());
     let base = if scratch {
-        format!("{}{}", AssetRoot::url_prefix(), protocol::SCRATCH_ROUTE)
+        image_prefix(true)
     } else {
         asset_base(root, &resolved)
     };
@@ -184,6 +185,17 @@ fn open_doc(
         path: resolved.display().to_string(),
         doc,
     })
+}
+
+/// The address the app serves a document's images from, whose end is a path under
+/// the folder the image protocol serves for it: the scheme, and for a temporary
+/// note its own route.
+fn image_prefix(scratch: bool) -> String {
+    if scratch {
+        format!("{}{}", AssetRoot::url_prefix(), protocol::SCRATCH_ROUTE)
+    } else {
+        AssetRoot::url_prefix().to_string()
+    }
 }
 
 /// What the renderer puts in front of a relative image path: the asset scheme
@@ -682,6 +694,51 @@ fn export_root(root: &AssetRoot, notes: &ScratchNotes, resolved: &Path) -> Optio
     } else {
         root.get()
     }
+}
+
+/// The standalone page for an export: the webview's body with its local images
+/// inlined from inside [`export_root`].
+fn assemble_export(
+    root: &AssetRoot,
+    notes: &ScratchNotes,
+    resolved: &Path,
+    body_html: &str,
+    extra_css: &str,
+) -> String {
+    let title = resolved
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Marklet document");
+    let contain = export_root(root, notes, resolved);
+    // The images the app rendered carry its own address: they are read back the
+    // way the protocol would serve them, from the route of this kind of document.
+    let scratch = notes.means_a_note(resolved);
+    let prefix = image_prefix(scratch);
+    let resolve = |rest: &str| -> Option<PathBuf> {
+        let dir = contain.as_deref()?;
+        if scratch {
+            protocol::resolve_scratch(dir, rest).ok()
+        } else if rest
+            .trim_start_matches('/')
+            .starts_with(protocol::SCRATCH_ROUTE)
+        {
+            // The protocol sends this to the temporary notes, not to a folder of that name.
+            None
+        } else {
+            protocol::resolve(dir, rest).ok()
+        }
+    };
+    crate::export::html::assemble_standalone(
+        title,
+        body_html,
+        extra_css,
+        resolved.parent(),
+        contain.as_deref(),
+        Some(&AppImages {
+            prefix: &prefix,
+            resolve: &resolve,
+        }),
+    )
 }
 
 /// Said outright rather than left to the asset-root check, which a vault holding
@@ -1656,19 +1713,7 @@ pub fn export_html(
     let resolved = export_source(&root, &notes, &PathBuf::from(path), target.is_some())?;
     let target = export_destination(&resolved, "html", target, &picked)?;
 
-    let title = resolved
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("Marklet document");
-
-    let contain = export_root(&root, &notes, &resolved);
-    let document = crate::export::html::assemble_standalone(
-        title,
-        &body_html,
-        &extra_css,
-        resolved.parent(),
-        contain.as_deref(),
-    );
+    let document = assemble_export(&root, &notes, &resolved, &body_html, &extra_css);
 
     std::fs::write(&target, document).map_err(|e| {
         IpcError::new(
@@ -2096,6 +2141,65 @@ mod tests {
                 .contains(&format!("src=\"{prefix}my%20notes/pic.png\"")),
             "{}",
             deep.doc.html
+        );
+    }
+
+    /// What the export gets from the webview is the opened body as it is, with
+    /// the app's own address on every image: the export has to read those back.
+    #[test]
+    fn an_export_inlines_the_images_the_app_rendered() {
+        let dir = std::env::temp_dir().join(format!("marklet-export-app-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("my notes")).unwrap();
+        fs::write(dir.join("my notes/pic.png"), b"png").unwrap();
+        fs::write(dir.join("secret.txt"), b"not an image").unwrap();
+        fs::write(
+            dir.join("my notes/deep.md"),
+            "![](pic.png)\n\n![](../secret.txt)\n\n![](gone.png)\n",
+        )
+        .unwrap();
+
+        let root = AssetRoot::new();
+        let vault = VaultState::default();
+        vault.open(&root, &dir).unwrap();
+        let opened = open_path(&root, Some(&vault), &dir.join("my notes/deep.md")).unwrap();
+        assert!(opened.doc.html.contains(AssetRoot::url_prefix()));
+
+        let notes = ScratchNotes::at(dir.join("scratch"));
+        let html = assemble_export(&root, &notes, Path::new(&opened.path), &opened.doc.html, "");
+        assert_eq!(html.matches("data:image/png;base64,").count(), 1, "{html}");
+        assert!(!html.contains(AssetRoot::url_prefix()), "{html}");
+    }
+
+    /// The scratch route belongs to the temporary notes: a document in a vault
+    /// never reaches it, not even a folder of the vault that has its name.
+    #[test]
+    fn a_saved_document_export_ignores_the_scratch_route() {
+        let dir = std::env::temp_dir().join(format!("marklet-export-route-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("__marklet_scratch__/assets")).unwrap();
+        fs::write(
+            dir.join("__marklet_scratch__/assets/untitled-1-1.png"),
+            b"png",
+        )
+        .unwrap();
+        fs::write(dir.join("a.md"), "x\n").unwrap();
+
+        let root = AssetRoot::new();
+        let vault = VaultState::default();
+        vault.open(&root, &dir).unwrap();
+        let opened = open_path(&root, Some(&vault), &dir.join("a.md")).unwrap();
+
+        let src = format!(
+            "{}__marklet_scratch__/assets/untitled-1-1.png",
+            AssetRoot::url_prefix()
+        );
+        let body = format!(r#"<img src="{src}" alt="">"#);
+        let notes = ScratchNotes::at(dir.join("scratch"));
+        let html = assemble_export(&root, &notes, Path::new(&opened.path), &body, "");
+        assert!(
+            !html.contains("data:") && !html.contains("localhost"),
+            "{html}"
         );
     }
 
@@ -3147,6 +3251,34 @@ mod scratch_tests {
         let doc = w.home.join("sub").join("b.md");
         put(&doc, "");
         assert_eq!(export_root(&w.root, &w.notes, &doc), Some(w.home.clone()));
+    }
+
+    #[test]
+    fn a_note_export_inlines_its_own_images_and_only_from_the_scratch_route() {
+        let w = world("export-images");
+        let (_, note) = w.note("x");
+        fs::create_dir_all(w.scratch().join("assets")).unwrap();
+        put(&w.scratch().join("assets/untitled-1-1.png"), "png");
+        fs::create_dir_all(w.home.join("assets")).unwrap();
+        put(&w.home.join("assets/untitled-1-1.png"), "png");
+        w.root.set(&w.home);
+
+        let img = |src: String| format!(r#"<img src="{src}" alt="">"#);
+        let export = |body: String| assemble_export(&w.root, &w.notes, &note, &body, "");
+
+        let own = export(img(format!(
+            "{}assets/untitled-1-1.png",
+            image_prefix(true)
+        )));
+        assert!(own.contains("data:image/png;base64,"), "{own}");
+        assert!(!own.contains("localhost"), "{own}");
+
+        // The plain route is the vault's: a note is not served from it.
+        let plain = export(img(format!(
+            "{}assets/untitled-1-1.png",
+            image_prefix(false)
+        )));
+        assert!(!plain.contains("data:"), "{plain}");
     }
 
     #[cfg(unix)]
