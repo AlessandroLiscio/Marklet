@@ -30,32 +30,29 @@ const LITE = EDITION === 'lite';
  * `import()` that is gated on document content. A read-only session that opens a
  * plain markdown file must download ZERO of these chunks.
  *
- * Budget (xz -9, as charged by the NSIS/LZMA installer) vs. P4's measured
- * reality — see the P4 diff receipt for the full table:
- *   mermaid     ~750 KB budgeted, ~649 KB measured (pinned 11.17.2; full only)
- *   codemirror  ~180 KB   loaded only on F2 / F3 / Ctrl+E (P7, not yet added)
- *   katex        ~200 KB budgeted,  ~63 KB JS measured (fonts are separate,
- *                unbudgeted assets — see src/lib/rich/katex.css's own header)
- *   hljs          ~28 KB budgeted,  ~32 KB measured (22-language custom subset)
+ * Budget (xz -9, as charged by the NSIS/LZMA installer), checked by
+ * `npm run size` (scripts/size-report.mjs), which CI runs on the linux-full leg:
+ *   codemirror  200 KiB   loaded only on F2 / F3 / Ctrl+E
+ *   katex       200 KiB   ~63 KiB JS measured (fonts are separate, unbudgeted
+ *                         assets — see src/lib/rich/katex.css's own header)
+ *   hljs         40 KiB   ~32 KiB measured (22-language custom subset)
+ *   any other   750 KiB   every generated mermaid chunk lands here
  *
  * See .claude/skills/size-budget/SKILL.md before touching manualChunks.
  *
- * Mermaid stays grouped as ONE chunk deliberately, not split by diagram type,
- * even though mermaid ships its own internal per-diagram-type code splitting
- * (flowchart, sequence, gantt, c4, cytoscape's layout engine, ...). P4 tried
- * un-grouping it and measured what broke: mermaid also statically depends on
- * katex, for math-in-diagram-label support, in a code path reachable
- * regardless of diagram type — un-grouping let that dependency bleed into
- * the SHARED katex chunk instead of staying contained inside mermaid's own
- * chunk (259 KB xz grouped vs. 519 KB xz ungrouped for the katex chunk
- * alone, in that experiment), which would have made every math-only document
- * in the full edition pay extra for mermaid's math-label support it never
- * uses. One predictable ~649 KB chunk, already under the 750 KB budget,
- * loaded only when a `.mermaid` node exists and never in lite (aliased to
- * the stub below), beats a smaller-looking but leakier split. Re-splitting
- * it is a legitimate follow-up if a later phase wants to chase the
- * per-diagram-type saving, but it needs its own measurement pass to solve
- * the katex bleed-through first, not a guess.
+ * Mermaid is deliberately NOT grouped. Grouped into one chunk it measured
+ * 652 KiB on 11.17.2 but 1033.5 KiB on 12.3.0, over the 750 KiB budget, mostly
+ * because mermaid 12 bundles elkjs (~336 KiB). Mermaid already splits itself:
+ * elk, cytoscape and each diagram type are loaded by their own `import()`, so
+ * leaving it to Rolldown keeps a flowchart at roughly 170 KiB and the largest
+ * piece (elk) at ~346 KiB. Lite never sees any of it (aliased to the stub).
+ *
+ * Mermaid depends on its own nested copy of katex (node_modules/mermaid/
+ * node_modules/katex, an older version than the root one) for math in diagram
+ * labels. The `katex` rule below would match that path too and pull the copy
+ * into the SHARED katex chunk, making every math-only document pay for it.
+ * Returning undefined for the nested path leaves it as its own lazy chunk,
+ * loaded only by a diagram that has math in a label.
  */
 export default defineConfig({
   plugins: [svelte()],
@@ -92,7 +89,7 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (id.includes('node_modules/mermaid')) return 'mermaid';
+          if (id.includes('node_modules/mermaid/node_modules/katex')) return undefined;
           if (id.includes('node_modules/katex')) return 'katex';
           if (id.includes('node_modules/highlight.js')) return 'hljs';
           if (id.includes('node_modules/@codemirror') || id.includes('node_modules/@lezer')) {

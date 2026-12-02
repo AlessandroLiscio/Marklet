@@ -30,7 +30,7 @@ import {
 } from './format';
 import { extensionFor, imageMarkdown, pickImage } from './paste';
 import { expandSnippet } from './snippets';
-import { computeSplice, sameText, utf8Length } from './splice';
+import { computeSplice, fileText, sameText, utf8Length } from './splice';
 import './editor.css';
 
 /**
@@ -101,8 +101,13 @@ export interface Session {
   format(kind: FormatKind): void;
   /** Inserts a table of `cols` columns and `rows` rows, the header among them. */
   insertTable(cols: number, rows: number): void;
-  /** Writes the buffer to the file now. Resolves once the write has finished. */
-  flush(): Promise<void>;
+  /** Writes the buffer to the file now. Resolves once the write has finished, `false` if it failed. */
+  flush(): Promise<boolean>;
+  /**
+   * The file moved: from here on, splice into `path`, which now holds `source`.
+   * Without `source` (it could not be read back) the buffer and baseline stay.
+   */
+  retarget(path: string, source?: string): Promise<void>;
   /** Whether the buffer holds changes the file does not. */
   isDirty(): boolean;
   destroy(): void;
@@ -124,10 +129,13 @@ export async function createSession(options: SessionOptions): Promise<Session> {
 
   const decorations = new Compartment();
 
+  /** Where saves go. Moves when a temporary note is saved somewhere real. */
+  let path = options.path;
   /** The text as Rust last confirmed it, and its length in bytes. */
   let baseline = options.source;
   let baselineBytes = utf8Length(options.source);
-  let saving: Promise<void> = Promise.resolve();
+  /** The write chain. Never rejects: one failed save must not wedge the next. */
+  let saving: Promise<unknown> = Promise.resolve();
   let destroyed = false;
   /**
    * Edit counter, bumped on every change; `savedRev` is the value the last
@@ -153,20 +161,20 @@ export async function createSession(options: SessionOptions): Promise<Session> {
    * only the region that still differs, so an edit somebody made in another
    * part of the file survives untouched.
    */
-  async function save(attempt = 0): Promise<void> {
-    if (destroyed) return;
+  async function save(attempt = 0): Promise<boolean> {
+    if (destroyed) return false;
 
-    const current = view.state.doc.toString();
+    const current = fileText(view.state.doc.toString(), baseline);
     const startedAt = rev;
     const splice = computeSplice(baseline, current);
     if (splice === null) {
       setClean(startedAt);
-      return;
+      return true;
     }
 
     try {
       const result = await spliceRange(
-        options.path,
+        path,
         splice.start,
         splice.end,
         splice.replacement,
@@ -176,16 +184,55 @@ export async function createSession(options: SessionOptions): Promise<Session> {
       baselineBytes = result.len;
       setClean(startedAt);
       options.onSaved?.(result.len);
+      return true;
     } catch (error) {
+      let failure = error;
       if (isIpcError(error) && error.kind === 'conflict' && attempt < MAX_RETRIES) {
-        baseline = await options.readSource();
-        baselineBytes = utf8Length(baseline);
-        await save(attempt + 1);
-        return;
+        try {
+          baseline = await options.readSource();
+          baselineBytes = utf8Length(baseline);
+          return await save(attempt + 1);
+        } catch (reread) {
+          failure = reread;
+        }
       }
-      const message = isIpcError(error) ? error.message : 'could not save the document';
+      const message = isIpcError(failure) ? failure.message : 'could not save the document';
       options.onError?.(message);
+      return false;
     }
+  }
+
+  /** The one range that turns `from` into `to`, in the editor's own (UTF-16) positions. */
+  function changeBetween(from: string, to: string) {
+    if (from === to) return null;
+    const max = Math.min(from.length, to.length);
+    let head = 0;
+    while (head < max && from[head] === to[head]) head += 1;
+    let tail = 0;
+    while (tail < max - head && from[from.length - 1 - tail] === to[to.length - 1 - tail]) tail += 1;
+    return { from: head, to: from.length - tail, insert: to.slice(head, to.length - tail) };
+  }
+
+  /**
+   * Takes in what moving the file changed in it (its image links), outside the
+   * undo history. Mapped over whatever was typed since the last save, so a
+   * keystroke that landed while the file was moving survives.
+   */
+  function adopt(source: string): void {
+    const lf = (text: string) => text.replace(/\r\n?/g, '\n');
+    const old = lf(baseline);
+    baseline = source;
+    baselineBytes = utf8Length(source);
+
+    const moved = changeBetween(old, lf(source));
+    if (moved !== null) {
+      const { ChangeSet, Transaction } = cm.state;
+      let changes = ChangeSet.of(moved, old.length);
+      const typed = changeBetween(old, view.state.doc.toString());
+      if (typed !== null) changes = changes.map(ChangeSet.of(typed, old.length));
+      view.dispatch({ changes, annotations: Transaction.addToHistory.of(false) });
+    }
+    if (sameText(view.state.doc, baseline)) setClean(rev);
   }
 
   /**
@@ -387,9 +434,20 @@ export async function createSession(options: SessionOptions): Promise<Session> {
       const text = view.state.doc.toString();
       applyEach((range) => applyTable(text, range.to, cols, rows));
     },
-    async flush() {
-      saving = saving.then(() => save());
-      await saving;
+    flush() {
+      const done = saving.then(() => save()).catch(() => false);
+      saving = done;
+      return done;
+    },
+    retarget(next, source) {
+      // On the write chain: a save already running finishes against the old file.
+      const done = saving.then(() => {
+        if (destroyed) return;
+        path = next;
+        if (source !== undefined) adopt(source);
+      });
+      saving = done.catch(() => {});
+      return done;
     },
     isDirty: () => rev !== savedRev,
     destroy() {

@@ -21,6 +21,14 @@ const CHUNK_BUDGETS = {
   hljs: 40 * 1024,
 };
 /**
+ * Every other .js chunk. Mermaid is no longer one chunk: it is whatever Rolldown
+ * splits out (elk, cytoscape, one chunk per diagram type, shared `chunk-*`), and
+ * those names are generated and change with each mermaid release. A name-keyed
+ * budget cannot follow them, so a chunk with no budget of its own gets this
+ * ceiling instead — the old single-mermaid-chunk budget, now charged per piece.
+ */
+const DEFAULT_CHUNK_BUDGET = 750 * 1024;
+/**
  * The BOOT stylesheet — `dist/assets/index-*.css`, the one `index.html` links,
  * gzipped — not `src/styles/**`.
  *
@@ -54,11 +62,14 @@ if (!existsSync(assets)) {
 } else {
   for (const file of readdirSync(assets).filter((f) => f.endsWith('.js')).sort()) {
     const size = xz(join(assets, file));
-    const budget = Object.entries(CHUNK_BUDGETS).find(([name]) => file.startsWith(name))?.[1];
-    const over = budget !== undefined && size > budget;
+    const budget =
+      Object.entries(CHUNK_BUDGETS).find(([name]) => file.startsWith(name))?.[1] ??
+      DEFAULT_CHUNK_BUDGET;
+    const over = size > budget;
     if (over) failures++;
-    const note = budget === undefined ? '' : ` (budget ${kib(budget)})${over ? '  OVER' : ''}`;
-    console.log(`  ${kib(size).padStart(10)}  ${file}${note}`);
+    console.log(
+      `  ${kib(size).padStart(10)}  ${file} (budget ${kib(budget)})${over ? '  OVER' : ''}`,
+    );
   }
 }
 
