@@ -5,11 +5,15 @@
 #
 #   scripts/selftest-windows.sh --installer <setup.exe>
 #   scripts/selftest-windows.sh --run <github-actions-run-id>   # downloads marklet-setup
+#   add --manual to also walk through the native dialog checklist (needs a terminal)
 #
 # The installer is unpacked with 7-Zip, never installed: the user's Marklet, its
 # file associations and its settings are not touched. Refuses to run while a
 # Marklet is open (the app is single-instance, so ours would hand over and exit).
-# Native file dialogs cannot be driven this way and are not covered.
+# Native dialogs: close-dirty and ctrl-w-dirty check that the unsaved-changes
+# dialog appears and cancel it, new-scratch checks that none appears, and
+# dialogs-manual (--manual) is a checklist for Save As, button labels, Save all,
+# the image move and Esc. The Open file and Open folder pickers are not covered.
 set -uo pipefail
 
 NAME=selftest-windows
@@ -17,17 +21,21 @@ ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
 BASE="$ROOT/tmp/reports/$NAME"
 RUN_REL="tmp/reports/$NAME/run_$(date +%Y%m%d_%H%M%S)"
 RUN="$ROOT/$RUN_REL"
-VERBOSE=0; INSTALLER=""; RUN_ID=""
+VERBOSE=0; MANUAL=0; INSTALLER=""; RUN_ID=""
 while (( $# )); do
   case "$1" in
     --installer) INSTALLER=${2:-}; shift 2 ;;
     --run) RUN_ID=${2:-}; shift 2 ;;
     --verbose) VERBOSE=1; shift ;;
-    *) echo "usage: $0 (--installer <setup.exe> | --run <run-id>) [--verbose]"; exit 2 ;;
+    --manual) MANUAL=1; shift ;;
+    *) echo "usage: $0 (--installer <setup.exe> | --run <run-id>) [--verbose] [--manual]"; exit 2 ;;
   esac
 done
 if [[ -z "$INSTALLER" && -z "$RUN_ID" ]]; then
-  echo "usage: $0 (--installer <setup.exe> | --run <run-id>) [--verbose]"; exit 2
+  echo "usage: $0 (--installer <setup.exe> | --run <run-id>) [--verbose] [--manual]"; exit 2
+fi
+if (( MANUAL )) && [[ ! -t 0 ]]; then
+  echo "error: --manual needs a terminal for the operator's answer"; exit 2
 fi
 
 mkdir -p "$BASE"
@@ -112,6 +120,15 @@ stage start scenario start
 stage explorer-new-file scenario explorer-new-file
 # Not `wslpath -w .../link.md`: it resolves the symlink and hands back the target, which tests nothing.
 stage wsl-symlink scenario wsl-symlink "$(wslpath -w "$FIXTURE")\\link.md"
+stage new-scratch scenario new-scratch
+stage ctrl-n scenario ctrl-n
+stage close-dirty scenario close-dirty
+stage ctrl-w-dirty scenario ctrl-w-dirty
+stage close-clean scenario close-clean
+stage close-empty-scratch scenario close-empty-scratch
+# Streams to the console whatever --verbose says: the operator has to read the steps.
+if (( MANUAL )); then VERBOSE=1 stage dialogs-manual scenario dialogs-manual
+else echo "SKIP dialogs-manual (run with --manual)"; fi
 
 if (( FAILED )); then echo "FAIL $FAILED/$TOTAL stages · logs: $RUN_REL"; exit 1; fi
 echo PASS

@@ -11,14 +11,19 @@
 //!
 //! See `.claude/skills/tauri-ipc/SKILL.md`.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager};
+use tauri_plugin_dialog::MessageDialogResult;
 
 use crate::platform;
-use crate::protocol::AssetRoot;
+use crate::protocol::{self, AssetRoot};
 use crate::render::{self, RenderOpts, RenderedDoc};
+use crate::scratch;
 use crate::store;
 use crate::vault::{
     self,
@@ -52,7 +57,7 @@ pub struct IpcError {
 }
 
 impl IpcError {
-    fn new(kind: IpcErrorKind, message: impl Into<String>, path: Option<&Path>) -> Self {
+    pub(crate) fn new(kind: IpcErrorKind, message: impl Into<String>, path: Option<&Path>) -> Self {
         Self {
             kind,
             message: message.into(),
@@ -76,6 +81,8 @@ pub struct OpenedDocument {
     /// open note was never highlighted in the tree.
     pub rel: Option<String>,
     pub title: String,
+    /// A temporary note this run created, not yet saved anywhere of the user's.
+    pub scratch: bool,
     #[serde(flatten)]
     pub doc: RenderedDoc,
 }
@@ -90,13 +97,33 @@ pub fn open_path(
     vault: Option<&VaultState>,
     path: &Path,
 ) -> Result<OpenedDocument, IpcError> {
-    let resolved = crate::webpath::canonicalize(path).map_err(|e| {
-        IpcError::new(
-            IpcErrorKind::NotFound,
-            format!("could not open the file: {e}"),
-            Some(path),
-        )
-    })?;
+    open_doc(root, vault, None, path)
+}
+
+/// [`open_path`] once there can be temporary notes: one is titled by its file
+/// name, belongs to no vault and **never moves the asset root**, which stays on
+/// whatever the user's own documents are being served from.
+fn open_doc(
+    root: &AssetRoot,
+    vault: Option<&VaultState>,
+    notes: Option<&ScratchNotes>,
+    path: &Path,
+) -> Result<OpenedDocument, IpcError> {
+    let note = match notes {
+        Some(notes) if notes.means_a_note(path) => Some(scratch_member(notes, path)?),
+        _ => None,
+    };
+    let scratch = note.is_some();
+    let resolved = match note {
+        Some(resolved) => resolved,
+        None => crate::webpath::canonicalize(path).map_err(|e| {
+            IpcError::new(
+                IpcErrorKind::NotFound,
+                format!("could not open the file: {e}"),
+                Some(path),
+            )
+        })?,
+    };
 
     if !resolved.is_file() {
         return Err(IpcError::new(
@@ -106,7 +133,7 @@ pub fn open_path(
         ));
     }
 
-    let bytes = std::fs::read(&resolved).map_err(|e| {
+    let bytes = read_doc(&resolved, scratch).map_err(|e| {
         IpcError::new(
             IpcErrorKind::Io,
             format!("could not read the file: {e}"),
@@ -118,7 +145,7 @@ pub fn open_path(
     // open the root is already widened to the vault, and narrowing it here for
     // every note opened inside one would break `![](../assets/x.png)` — an
     // ordinary shape in a vault. `VaultState::open` owns that decision.
-    if vault.is_none() {
+    if vault.is_none() && !scratch {
         if let Some(dir) = resolved.parent() {
             root.set(dir);
         }
@@ -128,10 +155,15 @@ pub fn open_path(
     // vault every `[[Note]]` is unresolved, which is the correct answer rather
     // than a degraded one: a single file has no notion of a sibling note.
     let resolver = vault.map(|v| v.resolver());
+    let base = if scratch {
+        format!("{}{}", AssetRoot::url_prefix(), protocol::SCRATCH_ROUTE)
+    } else {
+        asset_base(root, &resolved)
+    };
     let doc = render::render(
         &bytes,
         RenderOpts {
-            asset_base: Some(asset_base(root, &resolved).into()),
+            asset_base: Some(base.into()),
             wiki_resolver: resolver
                 .as_ref()
                 .map(|r| r as &dyn Fn(&str) -> Option<String>),
@@ -139,8 +171,16 @@ pub fn open_path(
     );
 
     Ok(OpenedDocument {
-        title: document_title(&resolved, &doc),
-        rel: vault.and_then(|v| v.relative_of(&resolved)),
+        scratch,
+        // A heading typed into a note does not rename its tab.
+        title: if scratch {
+            file_title(&resolved)
+        } else {
+            document_title(&resolved, &doc)
+        },
+        rel: vault
+            .filter(|_| !scratch)
+            .and_then(|v| v.relative_of(&resolved)),
         path: resolved.display().to_string(),
         doc,
     })
@@ -178,12 +218,482 @@ fn document_title(path: &Path, doc: &RenderedDoc) -> String {
         .iter()
         .find(|h| h.level == 1)
         .map(|h| h.text.clone())
-        .unwrap_or_else(|| {
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("Untitled")
-                .to_string()
+        .unwrap_or_else(|| file_title(path))
+}
+
+fn file_title(path: &Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Untitled")
+        .to_string()
+}
+
+// --- temporary notes: who may touch what -------------------------------------
+
+/// The temporary notes this run created, and the files their Save As dialogs
+/// returned: the only documents outside the asset root a command may edit.
+///
+/// Both sets hold canonical paths and are filled **only on this side**. A path
+/// gets in because Rust created the file or because the user answered a dialog,
+/// never because the webview named it.
+pub struct ScratchNotes {
+    dir: PathBuf,
+    issued: Mutex<HashSet<PathBuf>>,
+    granted: Mutex<HashSet<PathBuf>>,
+}
+
+impl Default for ScratchNotes {
+    fn default() -> Self {
+        Self::at(std::env::temp_dir().join(scratch::DIR_NAME))
+    }
+}
+
+/// Recovered from poisoning for the same reason [`PickedSave`] is.
+fn lock(set: &Mutex<HashSet<PathBuf>>) -> MutexGuard<'_, HashSet<PathBuf>> {
+    set.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl ScratchNotes {
+    /// Keeps the notes in `dir`, which is created with the first note.
+    fn at(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            issued: Mutex::default(),
+            granted: Mutex::default(),
+        }
+    }
+
+    fn is_issued(&self, path: &Path) -> bool {
+        lock(&self.issued).contains(path)
+    }
+
+    /// Whether `path` means a note, by its name or by what it resolves to.
+    fn means_a_note(&self, path: &Path) -> bool {
+        self.is_issued(path) || crate::webpath::canonicalize(path).is_ok_and(|c| self.is_issued(&c))
+    }
+}
+
+fn denied(message: &str, path: &Path) -> IpcError {
+    IpcError::new(IpcErrorKind::Denied, message, Some(path))
+}
+
+fn folder_error(e: std::io::Error, path: &Path) -> IpcError {
+    IpcError::new(
+        IpcErrorKind::Io,
+        format!("could not prepare the temporary notes folder: {e}"),
+        Some(path),
+    )
+}
+
+/// The temp directory is shared between users on unix, so somebody else could
+/// have made the folder first.
+#[cfg(unix)]
+fn owned_by_this_user(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid` takes nothing, cannot fail and touches no memory.
+    meta.uid() == unsafe { geteuid() }
+}
+
+/// The Windows temp directory is already per user.
+#[cfg(not(unix))]
+fn owned_by_this_user(_: &std::fs::Metadata) -> bool {
+    true
+}
+
+/// A folder notes may live in: a real directory, not a link or a junction, and
+/// this user's own.
+fn trusted_dir(dir: &Path) -> Result<(), IpcError> {
+    if std::fs::symlink_metadata(dir)
+        .is_ok_and(|m| scratch::is_plain_dir(&m) && owned_by_this_user(&m))
+    {
+        Ok(())
+    } else {
+        Err(denied(
+            "the temporary notes folder is not one Marklet can trust",
+            dir,
+        ))
+    }
+}
+
+/// The scratch folder and, once there is one, its `assets`. Asked again before
+/// every use, not only when they are made.
+fn trusted_scratch(dir: &Path) -> Result<(), IpcError> {
+    trusted_dir(dir)?;
+    let assets = dir.join(ASSET_DIR);
+    if assets.symlink_metadata().is_ok() {
+        trusted_dir(&assets)?;
+    }
+    Ok(())
+}
+
+/// Creates `dir` private to this user if it is not there, and checks it either
+/// way. Permissions are only tightened once the folder is known to be ours.
+fn private_dir(dir: &Path) -> Result<(), IpcError> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir).map_err(|e| folder_error(e, dir))?;
+    trusted_dir(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| folder_error(e, dir))?;
+    }
+    Ok(())
+}
+
+/// A note's `assets` folder, ready to be written into. Checked first, because
+/// `create_dir_all` would happily write through a link.
+fn note_assets(note: &Path) -> Result<(), IpcError> {
+    match note.parent() {
+        Some(dir) => private_dir(&dir.join(ASSET_DIR)),
+        None => Err(denied("that is not a temporary note", note)),
+    }
+}
+
+/// Creates the next temporary note and answers with its canonical path.
+fn create_scratch(root: &AssetRoot, notes: &ScratchNotes) -> Result<String, IpcError> {
+    private_dir(&notes.dir)?;
+    // Resolved once it exists: `%TEMP%` is often an 8.3 short name, and every
+    // comparison from here on is between canonical paths.
+    let dir = crate::webpath::canonicalize(&notes.dir).map_err(|e| folder_error(e, &notes.dir))?;
+    trusted_scratch(&dir)?;
+    root.set_scratch(&dir);
+
+    let note = scratch::create_note(&dir)
+        .and_then(|note| crate::webpath::canonicalize(&note))
+        .map_err(|e| {
+            IpcError::new(
+                IpcErrorKind::Io,
+                format!("could not create the note: {e}"),
+                Some(&dir),
+            )
+        })?;
+    lock(&notes.issued).insert(note.clone());
+    Ok(path_string(note))
+}
+
+/// Accepts `path` only as a note this run created that is still a plain file in
+/// folders still ours. Asked before every read, write, move and delete.
+///
+/// The leaf is looked at **unresolved** first: a note swapped for a link would
+/// otherwise canonicalize to wherever the link points.
+fn scratch_member(notes: &ScratchNotes, path: &Path) -> Result<PathBuf, IpcError> {
+    let missing = |e: std::io::Error| {
+        IpcError::new(
+            IpcErrorKind::NotFound,
+            format!("could not open the file: {e}"),
+            Some(path),
+        )
+    };
+    let not_a_note = || denied("that is not a temporary note", path);
+
+    let leaf = std::fs::symlink_metadata(path).map_err(missing)?;
+    if !scratch::is_plain_file(&leaf) {
+        return Err(not_a_note());
+    }
+    let resolved = crate::webpath::canonicalize(path).map_err(missing)?;
+    if !notes.is_issued(&resolved) {
+        return Err(not_a_note());
+    }
+    trusted_scratch(resolved.parent().ok_or_else(not_a_note)?)?;
+    Ok(resolved)
+}
+
+/// How a document path from the webview becomes a file the editing commands may
+/// touch: a temporary note of this run, a file its Save As dialog returned, or
+/// anything [`resolve_inside`] allows. The flag is `true` for a note.
+///
+/// For `splice_range`, `read_source`, `save_pasted_image` and `pick_image`
+/// only. A grant is for one exact file, never for its folder.
+fn resolve_doc(
+    root: &AssetRoot,
+    notes: &ScratchNotes,
+    path: &Path,
+) -> Result<(PathBuf, bool), IpcError> {
+    if notes.means_a_note(path) {
+        return Ok((scratch_member(notes, path)?, true));
+    }
+    if let Ok(resolved) = crate::webpath::canonicalize(path) {
+        if lock(&notes.granted).contains(&resolved) && resolved.is_file() {
+            return Ok((resolved, false));
+        }
+    }
+    Ok((resolve_inside(root, path)?, false))
+}
+
+/// The bytes of a resolved document. A note is read without following a link;
+/// anything else as before, because a cloud-sync placeholder in a user's own
+/// folder has to be followed.
+fn read_doc(path: &Path, note: bool) -> std::io::Result<Vec<u8>> {
+    if note {
+        scratch::read_leaf(path)
+    } else {
+        std::fs::read(path)
+    }
+}
+
+/// Where a note may be moved to, given what the Save As dialog returned.
+fn save_target(scratch_dir: &Path, chosen: &Path, open: &[String]) -> Result<PathBuf, IpcError> {
+    let invalid = |why: &str| IpcError::new(IpcErrorKind::Invalid, why, Some(chosen));
+    let (Some(parent), Some(name)) = (chosen.parent(), chosen.file_name()) else {
+        return Err(invalid("that is not a file name Marklet can use"));
+    };
+    let parent = crate::webpath::canonicalize(parent).map_err(|e| {
+        IpcError::new(
+            IpcErrorKind::NotFound,
+            format!("could not open that folder: {e}"),
+            Some(chosen),
+        )
+    })?;
+    if parent.starts_with(scratch_dir) {
+        return Err(invalid("choose a folder outside Marklet's temporary notes"));
+    }
+
+    let mut target = parent.join(name);
+    if let Ok(meta) = target.symlink_metadata() {
+        // A link would put the note somewhere the dialog never showed.
+        if !meta.is_file() {
+            return Err(denied("that name belongs to a folder or a link", &target));
+        }
+        // The name as the disk spells it, which is what open paths resolve to.
+        target = crate::webpath::canonicalize(&target).map_err(|e| {
+            IpcError::new(
+                IpcErrorKind::Io,
+                format!("could not check that file: {e}"),
+                Some(chosen),
+            )
+        })?;
+    }
+
+    let is_target = |open: &String| {
+        crate::webpath::canonicalize(Path::new(open)).unwrap_or_else(|_| PathBuf::from(open))
+            == target
+    };
+    if open.iter().any(is_target) {
+        return Err(invalid("that file is open in Marklet"));
+    }
+    Ok(target)
+}
+
+/// Moves the note at `path` to `chosen`, the Save As dialog's answer, and
+/// grants the new file to the editing commands.
+fn move_scratch(
+    notes: &ScratchNotes,
+    path: &Path,
+    chosen: PathBuf,
+    open: &[String],
+) -> Result<String, IpcError> {
+    let note = scratch_member(notes, path)?;
+    let Some(scratch_dir) = note.parent() else {
+        return Err(denied("that is not a temporary note", &note));
+    };
+
+    // A name without a Markdown extension gets `.md`. The dialog asked "replace
+    // it?" only about the name it showed, so an extended one has to be free.
+    let appended = !vault::scan::is_note(&chosen);
+    let chosen = if appended {
+        let mut name = chosen.into_os_string();
+        name.push(".md");
+        PathBuf::from(name)
+    } else {
+        chosen
+    };
+
+    let target = save_target(scratch_dir, &chosen, open)?;
+    scratch::move_note(&note, &target, appended)?;
+    lock(&notes.issued).remove(&note);
+
+    let target = crate::webpath::canonicalize(&target).unwrap_or(target);
+    lock(&notes.granted).insert(target.clone());
+    Ok(path_string(target))
+}
+
+/// Deletes a validated note with its images and forgets it.
+fn remove_note(notes: &ScratchNotes, note: &Path) -> Result<(), IpcError> {
+    scratch::delete_note(note).map_err(|e| {
+        IpcError::new(
+            IpcErrorKind::Io,
+            format!("could not delete the temporary note: {e}"),
+            Some(note),
+        )
+    })?;
+    lock(&notes.issued).remove(note);
+    Ok(())
+}
+
+/// Deletes a note with **nothing in it**, and only that. `only_if_empty` makes
+/// a note with text an ordinary `false` rather than a refusal.
+fn discard(notes: &ScratchNotes, path: &Path, only_if_empty: bool) -> Result<bool, IpcError> {
+    let note = scratch_member(notes, path)?;
+    let len = note
+        .symlink_metadata()
+        .map_err(|e| {
+            IpcError::new(
+                IpcErrorKind::Io,
+                format!("could not read the file: {e}"),
+                Some(&note),
+            )
+        })?
+        .len();
+    if len > 0 {
+        return if only_if_empty {
+            Ok(false)
+        } else {
+            Err(IpcError::new(
+                IpcErrorKind::Invalid,
+                "a temporary note with text is deleted only from the unsaved changes dialog",
+                Some(&note),
+            ))
+        };
+    }
+    remove_note(notes, &note)?;
+    Ok(true)
+}
+
+/// The notes a Discard answer may delete, every one checked before any is
+/// touched. A note already gone from disk still counts: its images remain.
+fn listed_notes(notes: &ScratchNotes, paths: &[String]) -> Result<Vec<PathBuf>, IpcError> {
+    paths
+        .iter()
+        .map(|path| {
+            let path = Path::new(path);
+            match scratch_member(notes, path) {
+                Err(e) if e.kind == IpcErrorKind::NotFound && notes.is_issued(path) => {
+                    if let Some(dir) = path.parent() {
+                        trusted_scratch(dir)?;
+                    }
+                    Ok(path.to_path_buf())
+                }
+                other => other,
+            }
         })
+        .collect()
+}
+
+fn delete_listed(notes: &ScratchNotes, paths: &[String]) -> Result<(), IpcError> {
+    for note in listed_notes(notes, paths)? {
+        remove_note(notes, &note)?;
+    }
+    Ok(())
+}
+
+/// What is about to be closed, which decides how the buttons read.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UnsavedKind {
+    Tab,
+    Window,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UnsavedChoice {
+    Save,
+    Discard,
+    Cancel,
+}
+
+impl UnsavedKind {
+    /// The save, discard and cancel buttons, in that order.
+    fn labels(self) -> [&'static str; 3] {
+        match self {
+            Self::Tab => ["Save", "Don't save", "Cancel"],
+            Self::Window => ["Save all", "Discard and close", "Cancel"],
+        }
+    }
+}
+
+/// Only the two exact labels do anything. Escape, the close box, a platform
+/// answering with a stock button and a dialog that failed all mean cancel.
+fn unsaved_choice(kind: UnsavedKind, answer: MessageDialogResult) -> UnsavedChoice {
+    let [save, discard, _] = kind.labels();
+    match answer {
+        MessageDialogResult::Custom(label) if label == save => UnsavedChoice::Save,
+        MessageDialogResult::Custom(label) if label == discard => UnsavedChoice::Discard,
+        _ => UnsavedChoice::Cancel,
+    }
+}
+
+/// How many file names the prompt spells out before it counts the rest.
+const PROMPT_NAMES: usize = 10;
+
+/// The prompt's text. What a Discard would delete is listed first, taken from
+/// the paths themselves, so the other names cannot push it off the list.
+fn unsaved_message(kind: UnsavedKind, names: &[String], scratch_paths: &[String]) -> String {
+    let mut rest: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut listed: Vec<&str> = Vec::new();
+    for path in scratch_paths {
+        let name = Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(path);
+        if let Some(at) = rest.iter().position(|n| *n == name) {
+            rest.remove(at);
+        }
+        listed.push(name);
+    }
+    listed.extend(rest);
+
+    let mut message = String::from(match kind {
+        UnsavedKind::Tab => "Save changes before closing this tab?\n",
+        UnsavedKind::Window => "Save changes before closing Marklet?\n",
+    });
+    for name in listed.iter().take(PROMPT_NAMES) {
+        message.push('\n');
+        // One name, one line.
+        message.extend(name.chars().filter(|c| !c.is_control()).take(120));
+    }
+    if listed.len() > PROMPT_NAMES {
+        message.push_str(&format!("\n… and {} more", listed.len() - PROMPT_NAMES));
+    }
+    message
+}
+
+/// The document an export reads. A temporary note sits outside the asset root,
+/// so it is accepted only when the user picked where the export goes: the
+/// default, beside the document, would be the scratch folder.
+fn export_source(
+    root: &AssetRoot,
+    notes: &ScratchNotes,
+    path: &Path,
+    has_target: bool,
+) -> Result<PathBuf, IpcError> {
+    if has_target && notes.means_a_note(path) {
+        return scratch_member(notes, path);
+    }
+    resolve_inside(root, path)
+}
+
+/// The folder an exported document's images must stay inside: what the image
+/// protocol serves for it, which is the vault root or the document's folder, and
+/// for a temporary note its own scratch folder.
+fn export_root(root: &AssetRoot, notes: &ScratchNotes, resolved: &Path) -> Option<PathBuf> {
+    if notes.means_a_note(resolved) {
+        resolved.parent().map(Path::to_path_buf)
+    } else {
+        root.get()
+    }
+}
+
+/// Said outright rather than left to the asset-root check, which a vault holding
+/// the temp directory would pass.
+fn refuse_in_editor(notes: &ScratchNotes, path: &Path) -> Result<(), IpcError> {
+    if notes.means_a_note(path) {
+        return Err(denied(
+            "Save the note first to open it in your editor",
+            path,
+        ));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -244,9 +754,10 @@ pub fn open_document(
     path: String,
     root: tauri::State<'_, AssetRoot>,
     vault: tauri::State<'_, VaultState>,
+    notes: tauri::State<'_, ScratchNotes>,
 ) -> Result<OpenedDocument, IpcError> {
     let vault_ref = vault.is_open().then_some(&*vault);
-    open_path(&root, vault_ref, &PathBuf::from(path))
+    open_doc(&root, vault_ref, Some(&notes), &PathBuf::from(path))
 }
 
 // --- settings and reading position (P3) ------------------------------------
@@ -417,9 +928,10 @@ pub fn open_note(
     rel: String,
     root: tauri::State<'_, AssetRoot>,
     vault: tauri::State<'_, VaultState>,
+    notes: tauri::State<'_, ScratchNotes>,
 ) -> Result<OpenedDocument, IpcError> {
     let path = vault.resolve_path(&rel)?;
-    open_path(&root, Some(&vault), &path)
+    open_doc(&root, Some(&vault), Some(&notes), &path)
 }
 
 // --- editing (P7) -----------------------------------------------------------
@@ -457,17 +969,18 @@ pub struct Spliced {
 /// without a window.
 pub fn splice(
     root: &AssetRoot,
+    notes: &ScratchNotes,
     path: &Path,
     start_byte: usize,
     end_byte: usize,
     replacement: &str,
     expected_len: usize,
 ) -> Result<Spliced, IpcError> {
-    // Canonicalize, then check containment — never the other way round. The
-    // reasoning, and the shared implementation, are in `resolve_inside`.
-    let resolved = resolve_inside(root, path)?;
+    // Canonicalize, then check — never the other way round. The reasoning, and
+    // the shared implementation, are in `resolve_doc` and `resolve_inside`.
+    let (resolved, note) = resolve_doc(root, notes, path)?;
 
-    let bytes = std::fs::read(&resolved).map_err(|e| {
+    let bytes = read_doc(&resolved, note).map_err(|e| {
         IpcError::new(
             IpcErrorKind::Io,
             format!("could not read the file: {e}"),
@@ -561,9 +1074,11 @@ pub fn splice_range(
     replacement: String,
     expected_len: usize,
     root: tauri::State<'_, AssetRoot>,
+    notes: tauri::State<'_, ScratchNotes>,
 ) -> Result<Spliced, IpcError> {
     splice(
         &root,
+        &notes,
         &PathBuf::from(path),
         start_byte,
         end_byte,
@@ -627,9 +1142,17 @@ fn resolve_inside(root: &AssetRoot, path: &Path) -> Result<PathBuf, IpcError> {
 /// file that is not already UTF-8 is not editable, and says so, rather than
 /// being silently converted.
 #[tauri::command]
-pub fn read_source(path: String, root: tauri::State<'_, AssetRoot>) -> Result<String, IpcError> {
-    let resolved = resolve_inside(&root, &PathBuf::from(path))?;
-    let bytes = std::fs::read(&resolved).map_err(|e| {
+pub fn read_source(
+    path: String,
+    root: tauri::State<'_, AssetRoot>,
+    notes: tauri::State<'_, ScratchNotes>,
+) -> Result<String, IpcError> {
+    source_of(&root, &notes, &PathBuf::from(path))
+}
+
+fn source_of(root: &AssetRoot, notes: &ScratchNotes, path: &Path) -> Result<String, IpcError> {
+    let (resolved, note) = resolve_doc(root, notes, path)?;
+    let bytes = read_doc(&resolved, note).map_err(|e| {
         IpcError::new(
             IpcErrorKind::Io,
             format!("could not read the file: {e}"),
@@ -655,12 +1178,12 @@ pub fn read_source(path: String, root: tauri::State<'_, AssetRoot>) -> Result<St
 const PASTE_EXTENSIONS: &[&str] = &["png", "jpg", "gif", "webp", "svg", "avif"];
 
 /// Where pasted images go, relative to the document. Mirrors `ASSET_DIR`.
-const ASSET_DIR: &str = "assets";
+pub(crate) const ASSET_DIR: &str = "assets";
 
 /// The document's own name reduced to something safe on NTFS and readable
 /// everywhere. The same shape as the render core's heading slug, and the same
 /// rules as `documentSlug()` in `src/lib/edit/paste.ts`.
-fn document_slug(stem: &str) -> String {
+pub(crate) fn document_slug(stem: &str) -> String {
     let mut slug = String::with_capacity(stem.len());
     for ch in stem.chars() {
         if ch.is_ascii_alphanumeric() {
@@ -683,7 +1206,7 @@ fn document_slug(stem: &str) -> String {
 /// `notes-2.png` must not have its name handed to a different picture, because
 /// another note may still link to it and would then silently show the wrong
 /// image.
-fn next_asset_index(dir: &Path, slug: &str) -> usize {
+pub(crate) fn next_asset_index(dir: &Path, slug: &str) -> usize {
     let mut highest = 0usize;
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 1;
@@ -717,6 +1240,17 @@ pub fn save_pasted_image(
     bytes: Vec<u8>,
     ext: String,
     root: tauri::State<'_, AssetRoot>,
+    notes: tauri::State<'_, ScratchNotes>,
+) -> Result<String, IpcError> {
+    save_image(&root, &notes, &PathBuf::from(doc_path), &bytes, &ext)
+}
+
+fn save_image(
+    root: &AssetRoot,
+    notes: &ScratchNotes,
+    doc: &Path,
+    bytes: &[u8],
+    ext: &str,
 ) -> Result<String, IpcError> {
     let ext = ext.to_ascii_lowercase();
     if !PASTE_EXTENSIONS.contains(&ext.as_str()) {
@@ -727,10 +1261,13 @@ pub fn save_pasted_image(
         ));
     }
 
-    let resolved = resolve_inside(&root, &PathBuf::from(doc_path))?;
+    let (resolved, note) = resolve_doc(root, notes, doc)?;
+    if note {
+        note_assets(&resolved)?;
+    }
     let (target, relative) = asset_target(&resolved, &ext)?;
 
-    std::fs::write(&target, &bytes).map_err(|e| {
+    std::fs::write(&target, bytes).map_err(|e| {
         IpcError::new(
             IpcErrorKind::Io,
             format!("could not save the image: {e}"),
@@ -771,7 +1308,7 @@ fn asset_target(doc: &Path, ext: &str) -> Result<(PathBuf, String), IpcError> {
 
 /// What the image picker offers and `place_image` accepts. Wider than
 /// [`PASTE_EXTENSIONS`] by `jpeg`: a file keeps the name its owner gave it.
-const PICK_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "svg", "avif"];
+pub(crate) const PICK_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "svg", "avif"];
 
 /// `to` as a path relative to the directory `from`, with forward slashes, or
 /// `None` when there is none (another drive) or a part is not valid UTF-8.
@@ -802,7 +1339,7 @@ fn relative_path(from: &Path, to: &Path) -> Option<String> {
 /// that folder is referenced where it is, with `../` where it sits above the
 /// document. One from anywhere else is copied into the document's assets
 /// folder first, exactly as a pasted image is, and referenced there.
-fn place_image(root: &Path, doc: &Path, picked: &Path) -> Result<String, IpcError> {
+fn place_image(root: Option<&Path>, doc: &Path, picked: &Path) -> Result<String, IpcError> {
     let picked = crate::webpath::canonicalize(picked).map_err(|e| {
         IpcError::new(
             IpcErrorKind::NotFound,
@@ -824,7 +1361,11 @@ fn place_image(root: &Path, doc: &Path, picked: &Path) -> Result<String, IpcErro
             )
         })?;
 
-    if picked.is_file() && picked.starts_with(root) {
+    // The document has to be under that folder too: a file saved outside an
+    // open vault cannot be served a path that climbs into it.
+    if root
+        .is_some_and(|root| picked.is_file() && picked.starts_with(root) && doc.starts_with(root))
+    {
         if let Some(relative) = doc.parent().and_then(|dir| relative_path(dir, &picked)) {
             return Ok(relative);
         }
@@ -841,6 +1382,21 @@ fn place_image(root: &Path, doc: &Path, picked: &Path) -> Result<String, IpcErro
     Ok(relative)
 }
 
+/// [`place_image`] for the document the webview named. A temporary note always
+/// gets its own copy: its images move or go with it, so notes share nothing.
+fn place_picked(
+    root: Option<&Path>,
+    doc: &Path,
+    note: bool,
+    picked: &Path,
+) -> Result<String, IpcError> {
+    if note {
+        note_assets(doc)?;
+        return place_image(None, doc, picked);
+    }
+    place_image(root, doc, picked)
+}
+
 /// Asks the OS for an image and answers with the path to put in the markdown,
 /// relative to the document; `None` when the user cancels.
 ///
@@ -852,17 +1408,13 @@ pub async fn pick_image(
     app: tauri::AppHandle,
     doc_path: String,
     root: tauri::State<'_, AssetRoot>,
+    notes: tauri::State<'_, ScratchNotes>,
 ) -> Result<Option<String>, IpcError> {
     use tauri_plugin_dialog::DialogExt;
 
-    let doc = resolve_inside(&root, &PathBuf::from(doc_path))?;
-    let base = root.get().ok_or_else(|| {
-        IpcError::new(
-            IpcErrorKind::Denied,
-            "no document is open, so there is nothing to add an image to",
-            Some(&doc),
-        )
-    })?;
+    let doc_path = PathBuf::from(doc_path);
+    // Refused before a dialog opens.
+    resolve_doc(&root, &notes, &doc_path)?;
 
     let picked = app
         .dialog()
@@ -874,9 +1426,14 @@ pub async fn pick_image(
         return Ok(None);
     };
 
-    blocking(move || place_image(&base, &doc, &picked))
-        .await
-        .map(Some)
+    blocking(move || {
+        // Asked again: the dialog stays open for as long as the user likes.
+        let root = app.state::<AssetRoot>();
+        let (doc, note) = resolve_doc(&root, &app.state::<ScratchNotes>(), &doc_path)?;
+        place_picked(root.get().as_deref(), &doc, note, &picked)
+    })
+    .await
+    .map(Some)
 }
 
 /// `MD_EDITOR` as `cli::parse` read it, held so [`reveal_in_editor`] can decide
@@ -895,9 +1452,12 @@ pub fn reveal_in_editor(
     line: usize,
     column: usize,
     root: tauri::State<'_, AssetRoot>,
+    notes: tauri::State<'_, ScratchNotes>,
     editor: tauri::State<'_, EditorSetting>,
 ) -> Result<String, IpcError> {
-    let resolved = resolve_inside(&root, &PathBuf::from(path))?;
+    let path = PathBuf::from(path);
+    refuse_in_editor(&notes, &path)?;
+    let resolved = resolve_inside(&root, &path)?;
     let candidates =
         crate::editor::candidates_for(editor.0.as_deref(), &resolved, line.max(1), column.max(1));
 
@@ -1011,9 +1571,10 @@ pub async fn export_pdf(
     path: String,
     target: Option<String>,
     root: tauri::State<'_, AssetRoot>,
+    notes: tauri::State<'_, ScratchNotes>,
     picked: tauri::State<'_, PickedSave>,
 ) -> Result<String, IpcError> {
-    let resolved = resolve_inside(&root, &PathBuf::from(path))?;
+    let resolved = export_source(&root, &notes, &PathBuf::from(path), target.is_some())?;
     let target = export_destination(&resolved, "pdf", target, &picked)?;
 
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1089,9 +1650,10 @@ pub fn export_html(
     extra_css: String,
     target: Option<String>,
     root: tauri::State<'_, AssetRoot>,
+    notes: tauri::State<'_, ScratchNotes>,
     picked: tauri::State<'_, PickedSave>,
 ) -> Result<String, IpcError> {
-    let resolved = resolve_inside(&root, &PathBuf::from(path))?;
+    let resolved = export_source(&root, &notes, &PathBuf::from(path), target.is_some())?;
     let target = export_destination(&resolved, "html", target, &picked)?;
 
     let title = resolved
@@ -1099,8 +1661,14 @@ pub fn export_html(
         .and_then(|s| s.to_str())
         .unwrap_or("Marklet document");
 
-    let document =
-        crate::export::html::assemble_standalone(title, &body_html, &extra_css, resolved.parent());
+    let contain = export_root(&root, &notes, &resolved);
+    let document = crate::export::html::assemble_standalone(
+        title,
+        &body_html,
+        &extra_css,
+        resolved.parent(),
+        contain.as_deref(),
+    );
 
     std::fs::write(&target, document).map_err(|e| {
         IpcError::new(
@@ -1314,55 +1882,136 @@ pub fn create_note(
     vault::create::create_note(&base, &parent, &name)
 }
 
-/// Asks the OS where a brand-new note should live, creates it empty, and
-/// answers with its absolute path. `None` when the user cancels.
+// --- temporary notes -------------------------------------------------------
+
+/// Creates an empty temporary note and answers with its path.
 ///
-/// For the start screen, where no folder is open yet. Unlike [`pick_save`] the
-/// write happens here, in Rust: the webview never supplies content or a path
-/// to write, so there is nothing for [`PickedSave`] to guard. A name the user
-/// confirmed replacing in the dialog is emptied.
+/// The webview supplies nothing at all: where the note goes and what it is
+/// called are decided here.
 #[tauri::command]
-pub async fn new_note_dialog(app: tauri::AppHandle) -> Result<Option<String>, IpcError> {
+pub fn new_scratch(
+    root: tauri::State<'_, AssetRoot>,
+    notes: tauri::State<'_, ScratchNotes>,
+) -> Result<String, IpcError> {
+    create_scratch(&root, &notes)
+}
+
+/// Asks where a temporary note should be kept and moves it there with its
+/// images. `None` when the user cancels, and then nothing has changed.
+///
+/// The webview says **which** note, never where it goes: that is the dialog's
+/// answer. `open` is the documents it has open, which may not be overwritten
+/// from under their tabs; it can only narrow what is accepted.
+#[tauri::command]
+pub async fn save_scratch_as(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    path: String,
+    open: Vec<String>,
+) -> Result<Option<String>, IpcError> {
     use tauri_plugin_dialog::DialogExt;
 
-    let chosen = app
-        .dialog()
-        .file()
-        .set_file_name("Untitled.md")
-        .add_filter("Markdown", &["md", "markdown", "mdown", "mkd"])
-        .set_title("New Markdown file")
-        .blocking_save_file();
+    let path = PathBuf::from(path);
+    // Refused before a dialog opens.
+    scratch_member(&app.state::<ScratchNotes>(), &path)?;
 
-    let Some(mut path) = chosen.and_then(|p| p.into_path().ok()) else {
-        return Ok(None);
-    };
-    let appended = !vault::scan::is_note(&path);
-    if appended {
-        let mut name = path.as_os_str().to_owned();
-        name.push(".md");
-        path = PathBuf::from(name);
-    }
+    blocking(move || {
+        let chosen = app
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_file_name("Untitled.md")
+            .add_filter("Markdown", &["md", "markdown", "mdown", "mkd"])
+            .set_title("Save note")
+            .blocking_save_file();
+        let Some(chosen) = chosen.and_then(|p| p.into_path().ok()) else {
+            return Ok(None);
+        };
+        move_scratch(&app.state::<ScratchNotes>(), &path, chosen, &open).map(Some)
+    })
+    .await
+}
 
-    // The OS dialog has already asked "replace it?" when the name was taken,
-    // and the answer it returns is yes; refusing here turned that confirmed
-    // answer into an error. Only for the name the user saw: one we extended
-    // with `.md` was never confirmed, so it must not exist. The explorer's name
-    // field has no dialog, so `vault::create::create_note` always refuses.
-    let mut open = std::fs::OpenOptions::new();
-    open.write(true);
-    if appended {
-        open.create_new(true);
-    } else {
-        open.create(true).truncate(true);
+/// Deletes a temporary note with nothing in it. `false` when it has text and
+/// `only_if_empty` was asked for. A note with text is only ever deleted by
+/// [`ask_unsaved`], after the user said so.
+#[tauri::command(rename_all = "snake_case")]
+pub fn discard_scratch(
+    path: String,
+    only_if_empty: bool,
+    notes: tauri::State<'_, ScratchNotes>,
+) -> Result<bool, IpcError> {
+    discard(&notes, &PathBuf::from(path), only_if_empty)
+}
+
+/// The native Save / Don't save / Cancel question.
+///
+/// On a discard answer the notes in `scratch_paths` are deleted here, so that
+/// the webview has no way to delete a note with text that skips the question.
+/// They are checked before the dialog opens and again after it.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn ask_unsaved(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    kind: UnsavedKind,
+    names: Vec<String>,
+    scratch_paths: Vec<String>,
+) -> Result<UnsavedChoice, IpcError> {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+    listed_notes(&app.state::<ScratchNotes>(), &scratch_paths)?;
+
+    blocking(move || {
+        let [save, discard, cancel] = kind.labels().map(String::from);
+        let answer = app
+            .dialog()
+            .message(unsaved_message(kind, &names, &scratch_paths))
+            .title("Marklet")
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::YesNoCancelCustom(
+                save, discard, cancel,
+            ))
+            .parent(&window)
+            .blocking_show_with_result();
+
+        let choice = unsaved_choice(kind, answer);
+        if choice == UnsavedChoice::Discard {
+            delete_listed(&app.state::<ScratchNotes>(), &scratch_paths)?;
+        }
+        Ok(choice)
+    })
+    .await
+}
+
+/// Whether closing the window has to ask the webview first.
+///
+/// Off until the webview says there is something to lose, so one that crashed or
+/// never booted cannot keep the window from closing.
+#[derive(Default)]
+pub struct CloseGuard(pub AtomicBool);
+
+impl CloseGuard {
+    pub fn armed(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
     }
-    open.open(&path).map_err(|e| {
+}
+
+#[tauri::command]
+pub fn set_close_guard(on: bool, guard: tauri::State<'_, CloseGuard>) {
+    guard.0.store(on, Ordering::SeqCst);
+}
+
+/// Closes the window for good. `destroy`, not `close`: no second close request,
+/// so the guard does not have to be taken down first.
+#[tauri::command]
+pub fn close_window(window: tauri::WebviewWindow) -> Result<(), IpcError> {
+    window.destroy().map_err(|e| {
         IpcError::new(
             IpcErrorKind::Io,
-            format!("could not create the file: {e}"),
-            Some(&path),
+            format!("could not close the window: {e}"),
+            None,
         )
-    })?;
-    Ok(Some(path_string(path)))
+    })
 }
 
 /// A picked path as the string the rest of the boundary speaks.
@@ -1507,6 +2156,27 @@ mod splice_tests {
 
     fn read(path: &Path) -> String {
         fs::read_to_string(path).unwrap()
+    }
+
+    /// The write path with no temporary note issued, which is what every case
+    /// here is about.
+    fn splice(
+        root: &AssetRoot,
+        path: &Path,
+        start_byte: usize,
+        end_byte: usize,
+        replacement: &str,
+        expected_len: usize,
+    ) -> Result<Spliced, IpcError> {
+        super::splice(
+            root,
+            &ScratchNotes::default(),
+            path,
+            start_byte,
+            end_byte,
+            replacement,
+            expected_len,
+        )
     }
 
     /// The hand-aligned table from `tests/fixtures/table-aligned.md`'s shape:
@@ -1997,9 +2667,9 @@ mod pick_image_tests {
     #[test]
     fn an_image_inside_the_open_folder_is_referenced_in_place() {
         let (root, doc) = vault("inside");
-        let beside = place_image(&root, &doc, &root.join("notes/pic.png")).unwrap();
+        let beside = place_image(Some(&root), &doc, &root.join("notes/pic.png")).unwrap();
         assert_eq!(beside, "pic.png");
-        let above = place_image(&root, &doc, &root.join("shared/logo.svg")).unwrap();
+        let above = place_image(Some(&root), &doc, &root.join("shared/logo.svg")).unwrap();
         assert_eq!(above, "../shared/logo.svg");
         assert!(!root.join("notes/assets").exists(), "nothing was copied");
     }
@@ -2015,19 +2685,553 @@ mod pick_image_tests {
 
         // The root here is the document's own folder, as for a file opened alone.
         let narrow = root.join("notes");
-        let relative = place_image(&narrow, &doc, &file).unwrap();
+        let relative = place_image(Some(&narrow), &doc, &file).unwrap();
         assert_eq!(relative, "assets/doc-1.jpg");
         assert_eq!(fs::read(narrow.join(&relative)).unwrap(), b"jpg");
         assert_eq!(
-            place_image(&narrow, &doc, &file).unwrap(),
+            place_image(Some(&narrow), &doc, &file).unwrap(),
             "assets/doc-2.jpg"
+        );
+    }
+
+    /// A document saved outside the open vault: a path relative to it into the
+    /// vault would be one the asset scheme cannot serve from there.
+    #[test]
+    fn a_document_outside_the_open_folder_gets_a_copy_not_a_climbing_path() {
+        let (root, _) = vault("doc-outside");
+        let narrow = root.join("shared");
+        let doc = root.join("notes/doc.md");
+        assert_eq!(
+            place_image(Some(&narrow), &doc, &narrow.join("logo.svg")).unwrap(),
+            "assets/doc-1.svg"
         );
     }
 
     #[test]
     fn a_file_that_is_not_an_image_is_refused() {
         let (root, doc) = vault("refused");
-        let err = place_image(&root, &doc, &doc).unwrap_err();
+        let err = place_image(Some(&root), &doc, &doc).unwrap_err();
         assert_eq!(err.kind, IpcErrorKind::Invalid);
+    }
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::*;
+    use std::fs;
+    use tauri_plugin_dialog::MessageDialogResult;
+
+    /// A temp folder standing in for `%TEMP%` (`marklet-scratch` in it) beside
+    /// the user's own `home`, and a registry pointed at the former. Never the
+    /// real temp folder: a test must not touch the notes of a running Marklet.
+    struct World {
+        base: PathBuf,
+        home: PathBuf,
+        root: AssetRoot,
+        notes: ScratchNotes,
+    }
+
+    fn world(name: &str) -> World {
+        let base =
+            std::env::temp_dir().join(format!("marklet-ipc-notes-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("home")).unwrap();
+        let base = crate::webpath::canonicalize(&base).unwrap();
+        World {
+            home: base.join("home"),
+            notes: ScratchNotes::at(base.join(crate::scratch::DIR_NAME)),
+            root: AssetRoot::new(),
+            base,
+        }
+    }
+
+    impl World {
+        /// A new temporary note holding `body`.
+        fn note(&self, body: &str) -> (String, PathBuf) {
+            let issued = create_scratch(&self.root, &self.notes).unwrap();
+            fs::write(&issued, body).unwrap();
+            (issued.clone(), PathBuf::from(issued))
+        }
+
+        fn scratch(&self) -> PathBuf {
+            self.base.join(crate::scratch::DIR_NAME)
+        }
+
+        fn save(&self, note: &str, chosen: PathBuf) -> Result<String, IpcError> {
+            move_scratch(&self.notes, Path::new(note), chosen, &[])
+        }
+
+        fn splice(&self, path: &Path, text: &str) -> Result<Spliced, IpcError> {
+            let len = fs::read(path).map_or(0, |b| b.len());
+            splice(&self.root, &self.notes, path, 0, 0, text, len)
+        }
+    }
+
+    fn put(path: &Path, body: &str) {
+        fs::write(path, body).unwrap();
+    }
+
+    fn text(path: &Path) -> String {
+        fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn a_new_note_is_empty_canonical_and_numbered() {
+        let w = world("new");
+        let first = create_scratch(&w.root, &w.notes).unwrap();
+        let second = create_scratch(&w.root, &w.notes).unwrap();
+
+        assert_eq!(
+            PathBuf::from(&first),
+            crate::webpath::canonicalize(&w.scratch().join("Untitled-1.md")).unwrap()
+        );
+        assert!(second.ends_with("Untitled-2.md"), "{second}");
+        assert_eq!(text(Path::new(&first)), "");
+        assert_eq!(w.root.scratch().as_deref(), Path::new(&first).parent());
+        assert_eq!(w.root.get(), None, "scratch never moves the asset root");
+    }
+
+    #[test]
+    fn a_note_is_titled_by_its_file_name_and_leaves_the_asset_root_alone() {
+        let w = world("open");
+        let (_, note) = w.note("# A heading\n\n![](assets/untitled-1-1.png)\n");
+
+        let opened = open_doc(&w.root, None, Some(&w.notes), &note).unwrap();
+        assert!(opened.scratch);
+        assert_eq!(opened.title, "Untitled-1.md");
+        assert_eq!(opened.rel, None);
+        let src = format!(
+            "src=\"{}__marklet_scratch__/assets/untitled-1-1.png\"",
+            AssetRoot::url_prefix()
+        );
+        assert!(opened.doc.html.contains(&src), "{}", opened.doc.html);
+        assert_eq!(w.root.get(), None);
+
+        put(&w.home.join("plain.md"), "# Plain\n");
+        let plain = open_doc(&w.root, None, Some(&w.notes), &w.home.join("plain.md")).unwrap();
+        assert!(!plain.scratch);
+        assert_eq!(plain.title, "Plain");
+        assert_eq!(w.root.get().as_ref(), Some(&w.home));
+
+        open_doc(&w.root, None, Some(&w.notes), &note).unwrap();
+        assert_eq!(w.root.get().as_ref(), Some(&w.home), "still the user's");
+    }
+
+    /// Membership is judged on the resolved path, so no spelling of an issued
+    /// note is refused and none of anything else is accepted.
+    #[test]
+    fn membership_is_judged_on_the_canonical_path_whatever_the_spelling() {
+        let w = world("spelling");
+        let (_, note) = w.note("");
+        let mut spellings = vec![
+            note.clone(),
+            note.parent().unwrap().join(".").join("Untitled-1.md"),
+            w.scratch().join("assets").join("..").join("Untitled-1.md"),
+        ];
+        fs::create_dir_all(w.scratch().join("assets")).unwrap();
+        if cfg!(windows) {
+            // Without the `\\?\` prefix `canonicalize` adds, and in another case.
+            let plain = note
+                .to_str()
+                .unwrap()
+                .trim_start_matches(r"\\?\")
+                .to_string();
+            spellings.push(PathBuf::from(&plain));
+            spellings.push(PathBuf::from(plain.to_uppercase()));
+        }
+        for spelling in spellings {
+            let (resolved, scratch) = resolve_doc(&w.root, &w.notes, &spelling)
+                .unwrap_or_else(|e| panic!("{}: {}", spelling.display(), e.message));
+            assert_eq!((resolved, scratch), (note.clone(), true));
+        }
+
+        // In the folder but not issued by this run: a crash leftover.
+        let leftover = w.scratch().join("Untitled-99.md");
+        put(&leftover, "");
+        let err = resolve_doc(&w.root, &w.notes, &leftover).unwrap_err();
+        assert_eq!(err.kind, IpcErrorKind::Denied);
+    }
+
+    #[test]
+    fn discard_outside_the_issued_notes_is_denied() {
+        let w = world("outside");
+        w.note("");
+        let mine = w.home.join("empty.md");
+        put(&mine, "");
+        let leftover = w.scratch().join("Untitled-50.md");
+        put(&leftover, "");
+        let climbing = w.scratch().join("..").join("home").join("empty.md");
+
+        for path in [&mine, &leftover, &climbing] {
+            let err = discard(&w.notes, path, true).unwrap_err();
+            assert_eq!(err.kind, IpcErrorKind::Denied, "{}", path.display());
+            assert!(path.exists());
+        }
+    }
+
+    #[test]
+    fn discard_deletes_only_an_empty_note_and_only_its_own_images() {
+        let w = world("discard");
+        let (_, note) = w.note(" \n");
+        let assets = w.scratch().join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        put(&assets.join("untitled-1-1.png"), "mine");
+        put(&assets.join("untitled-10-1.png"), "not mine");
+
+        // Whitespace is text.
+        assert!(!discard(&w.notes, &note, true).unwrap());
+        let err = discard(&w.notes, &note, false).unwrap_err();
+        assert_eq!(err.kind, IpcErrorKind::Invalid);
+        assert_eq!(text(&note), " \n");
+        assert!(assets.join("untitled-1-1.png").exists());
+
+        put(&note, "");
+        assert!(discard(&w.notes, &note, true).unwrap());
+        assert!(!note.exists());
+        assert!(!assets.join("untitled-1-1.png").exists());
+        assert!(assets.join("untitled-10-1.png").exists());
+        // A missing file is never reported as an empty one.
+        assert_eq!(
+            discard(&w.notes, &note, true).unwrap_err().kind,
+            IpcErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn a_discard_answer_deletes_exactly_the_listed_notes() {
+        let w = world("listed");
+        let (first, a) = w.note("one");
+        let (second, b) = w.note("two");
+        let mine = w.home.join("mine.md");
+        put(&mine, "mine");
+
+        delete_listed(&w.notes, &[first]).unwrap();
+        assert!(!a.exists());
+        assert!(b.exists());
+
+        // One path that is not a note refuses the whole list.
+        let err =
+            delete_listed(&w.notes, &[second.clone(), mine.display().to_string()]).unwrap_err();
+        assert_eq!(err.kind, IpcErrorKind::Denied);
+        assert!(b.exists() && mine.exists());
+
+        // A note something else already removed is not a reason to fail.
+        fs::remove_file(&b).unwrap();
+        delete_listed(&w.notes, &[second]).unwrap();
+    }
+
+    #[test]
+    fn only_the_two_exact_custom_labels_are_not_cancel() {
+        let custom = |label: &str| MessageDialogResult::Custom(label.to_string());
+        let tab = |answer| unsaved_choice(UnsavedKind::Tab, answer);
+        let window = |answer| unsaved_choice(UnsavedKind::Window, answer);
+
+        assert_eq!(tab(custom("Save")), UnsavedChoice::Save);
+        assert_eq!(tab(custom("Don't save")), UnsavedChoice::Discard);
+        assert_eq!(window(custom("Save all")), UnsavedChoice::Save);
+        assert_eq!(window(custom("Discard and close")), UnsavedChoice::Discard);
+
+        for answer in [
+            MessageDialogResult::Yes,
+            MessageDialogResult::No,
+            MessageDialogResult::Ok,
+            MessageDialogResult::Cancel,
+            custom("Cancel"),
+            custom("save"),
+            custom(""),
+            custom("Save all"),
+            custom("Discard and close"),
+        ] {
+            assert_eq!(tab(answer.clone()), UnsavedChoice::Cancel, "{answer:?}");
+        }
+        for answer in [
+            custom("Save"),
+            custom("Don't save"),
+            custom("Cancel"),
+            MessageDialogResult::Yes,
+            MessageDialogResult::Cancel,
+        ] {
+            assert_eq!(window(answer.clone()), UnsavedChoice::Cancel, "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn the_prompt_names_at_most_ten_and_always_what_it_may_delete() {
+        let names: Vec<String> = (1..=13).map(|n| format!("file-{n}.md")).collect();
+        let message = unsaved_message(
+            UnsavedKind::Window,
+            &names,
+            &["/tmp/marklet-scratch/Untitled-4.md".to_string()],
+        );
+        assert!(message.contains("Untitled-4.md"), "{message}");
+        assert!(message.contains("file-9.md"), "{message}");
+        assert!(!message.contains("file-10.md"), "{message}");
+        assert!(message.contains("and 4 more"), "{message}");
+
+        let one = unsaved_message(
+            UnsavedKind::Tab,
+            &["Untitled-1.md".to_string()],
+            &["/tmp/marklet-scratch/Untitled-1.md".to_string()],
+        );
+        assert_eq!(one.matches("Untitled-1.md").count(), 1, "{one}");
+
+        // A name is one line: it cannot write the dialog's text.
+        let forged = unsaved_message(UnsavedKind::Tab, &["a\n\nb".to_string()], &[]);
+        assert!(forged.contains("ab"), "{forged}");
+    }
+
+    #[test]
+    fn an_appended_name_that_exists_is_refused() {
+        let w = world("appended");
+        let (note, path) = w.note("mine");
+        put(&w.home.join("taken.md"), "theirs");
+
+        let err = w.save(&note, w.home.join("taken")).unwrap_err();
+        assert_eq!(err.kind, IpcErrorKind::Invalid);
+        assert_eq!(text(&w.home.join("taken.md")), "theirs");
+        assert!(path.exists());
+
+        let saved = w.save(&note, w.home.join("fresh")).unwrap();
+        assert!(saved.ends_with("fresh.md"), "{saved}");
+        assert_eq!(text(Path::new(&saved)), "mine");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_name_the_dialog_confirmed_is_replaced() {
+        let w = world("replaced");
+        let (note, path) = w.note("new text");
+        put(&w.home.join("old.md"), "old text");
+
+        let saved = w.save(&note, w.home.join("old.md")).unwrap();
+        assert_eq!(
+            PathBuf::from(&saved),
+            crate::webpath::canonicalize(&w.home.join("old.md")).unwrap()
+        );
+        assert_eq!(text(&w.home.join("old.md")), "new text");
+        assert!(!path.exists());
+        // The note is gone from the registry with its file.
+        assert_eq!(
+            w.save(&note, w.home.join("again.md")).unwrap_err().kind,
+            IpcErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn a_target_in_the_scratch_folder_or_open_in_marklet_is_refused() {
+        let w = world("refused-target");
+        let (note, path) = w.note("mine");
+        fs::create_dir_all(w.scratch().join("assets")).unwrap();
+        for inside in [
+            w.scratch().join("kept.md"),
+            w.scratch().join("assets/kept.md"),
+            w.home
+                .join("..")
+                .join(crate::scratch::DIR_NAME)
+                .join("kept.md"),
+            path.clone(),
+        ] {
+            let err = w.save(&note, inside.clone()).unwrap_err();
+            assert_eq!(err.kind, IpcErrorKind::Invalid, "{}", inside.display());
+        }
+
+        put(&w.home.join("open.md"), "being edited");
+        let open = [w.home.join(".").join("open.md").display().to_string()];
+        let err = move_scratch(&w.notes, &path, w.home.join("open.md"), &open).unwrap_err();
+        assert_eq!(err.kind, IpcErrorKind::Invalid);
+        assert_eq!(err.message, "that file is open in Marklet");
+        assert_eq!(text(&w.home.join("open.md")), "being edited");
+
+        fs::create_dir(w.home.join("folder.md")).unwrap();
+        let err = w.save(&note, w.home.join("folder.md")).unwrap_err();
+        assert_eq!(err.kind, IpcErrorKind::Denied);
+
+        assert_eq!(text(&path), "mine");
+        // And only an issued note can be the source of any of this.
+        let theirs = w.home.join("open.md");
+        let err = move_scratch(&w.notes, &theirs, w.home.join("copy.md"), &[]).unwrap_err();
+        assert_eq!(err.kind, IpcErrorKind::Denied);
+    }
+
+    #[test]
+    fn a_granted_save_as_path_can_be_edited_and_its_sibling_cannot() {
+        let w = world("granted");
+        let (note, path) = w.note("body\n");
+        put(&w.home.join("sibling.md"), "sibling\n");
+        let saved = PathBuf::from(w.save(&note, w.home.join("saved.md")).unwrap());
+
+        // No asset root at all: the grant alone is what allows this.
+        w.splice(&saved, "x ").unwrap();
+        assert_eq!(text(&saved), "x body\n");
+        assert_eq!(source_of(&w.root, &w.notes, &saved).unwrap(), "x body\n");
+
+        let sibling = w.home.join("sibling.md");
+        assert_eq!(
+            w.splice(&sibling, "x").unwrap_err().kind,
+            IpcErrorKind::Denied
+        );
+        assert!(source_of(&w.root, &w.notes, &sibling).is_err());
+        assert_eq!(text(&sibling), "sibling\n");
+        // The old place is not writable any more.
+        assert_eq!(
+            w.splice(&path, "x").unwrap_err().kind,
+            IpcErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn a_note_can_be_edited_while_a_vault_is_open() {
+        let w = world("with-vault");
+        put(&w.home.join("in-vault.md"), "# V\n");
+        let vault = VaultState::default();
+        vault.open(&w.root, &w.home).unwrap();
+        let (_, note) = w.note("");
+
+        let opened = open_doc(&w.root, Some(&vault), Some(&w.notes), &note).unwrap();
+        assert!(opened.scratch);
+        assert_eq!(opened.rel, None);
+        w.splice(&note, "typed").unwrap();
+        assert_eq!(source_of(&w.root, &w.notes, &note).unwrap(), "typed");
+        assert_eq!(w.root.get().as_ref(), Some(&w.home));
+    }
+
+    #[test]
+    fn images_of_a_note_are_always_its_own_copies() {
+        let w = world("images");
+        let (_, note) = w.note("");
+        let pasted = save_image(&w.root, &w.notes, &note, b"png", "png").unwrap();
+        assert_eq!(pasted, "assets/untitled-1-1.png");
+        assert_eq!(fs::read(w.scratch().join(&pasted)).unwrap(), b"png");
+
+        // Already inside the scratch folder, under a root that covers it: still
+        // copied, so that discarding one note cannot break another.
+        let again = place_picked(Some(&w.base), &note, true, &w.scratch().join(&pasted)).unwrap();
+        assert_eq!(again, "assets/untitled-1-2.png");
+    }
+
+    /// Under a vault that happens to contain the temp folder, the asset-root
+    /// check alone would let F4 through.
+    #[test]
+    fn a_note_is_never_handed_to_an_external_editor() {
+        let w = world("editor");
+        let (_, note) = w.note("");
+        w.root.set(&w.base);
+        let err = refuse_in_editor(&w.notes, &note).unwrap_err();
+        assert_eq!(err.kind, IpcErrorKind::Denied);
+        assert_eq!(err.message, "Save the note first to open it in your editor");
+        put(&w.home.join("a.md"), "");
+        refuse_in_editor(&w.notes, &w.home.join("a.md")).unwrap();
+    }
+
+    #[test]
+    fn a_note_exports_only_to_a_target_the_user_picked() {
+        let w = world("export");
+        let (_, note) = w.note("x");
+        assert_eq!(export_source(&w.root, &w.notes, &note, true).unwrap(), note);
+        assert!(export_source(&w.root, &w.notes, &note, false).is_err());
+        // Anything else still has to be under the asset root.
+        put(&w.home.join("a.md"), "");
+        assert!(export_source(&w.root, &w.notes, &w.home.join("a.md"), true).is_err());
+    }
+
+    #[test]
+    fn an_export_keeps_its_images_inside_what_the_protocol_serves() {
+        let w = world("export-root");
+        let (_, note) = w.note("x");
+        // A temporary note: its own scratch folder, never the asset root.
+        w.root.set(&w.home);
+        assert_eq!(export_root(&w.root, &w.notes, &note), Some(w.scratch()));
+
+        // A document in a vault: the vault root, not the document's folder.
+        fs::create_dir_all(w.home.join("sub")).unwrap();
+        let doc = w.home.join("sub").join("b.md");
+        put(&doc, "");
+        assert_eq!(export_root(&w.root, &w.notes, &doc), Some(w.home.clone()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_out_of_the_scratch_folder_is_denied() {
+        use std::os::unix::fs::symlink;
+
+        let w = world("symlink");
+        let (name, note) = w.note("");
+        let secret = w.home.join("secret.md");
+        put(&secret, "secret");
+        fs::remove_file(&note).unwrap();
+        symlink(&secret, &note).unwrap();
+        // Even with the target under the asset root.
+        w.root.set(&w.home);
+
+        assert_eq!(
+            resolve_doc(&w.root, &w.notes, &note).unwrap_err().kind,
+            IpcErrorKind::Denied
+        );
+        assert!(w.splice(&note, "x").is_err());
+        assert!(discard(&w.notes, &note, true).is_err());
+        assert!(delete_listed(&w.notes, std::slice::from_ref(&name)).is_err());
+        assert!(w.save(&name, w.home.join("out.md")).is_err());
+        assert!(open_doc(&w.root, None, Some(&w.notes), &note).is_err());
+        assert_eq!(text(&secret), "secret");
+
+        // A link as the Save As target is refused, not written through.
+        let (fresh, _) = w.note("mine");
+        symlink(&secret, w.home.join("link.md")).unwrap();
+        let err = w.save(&fresh, w.home.join("link.md")).unwrap_err();
+        assert_eq!(err.kind, IpcErrorKind::Denied);
+        assert_eq!(text(&secret), "secret");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_scratch_folder_is_private_and_never_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let w = world("private");
+        w.note("");
+        let mode = fs::metadata(w.scratch()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+
+        let w = world("linked-dir");
+        std::os::unix::fs::symlink(&w.home, w.scratch()).unwrap();
+        let err = create_scratch(&w.root, &w.notes).unwrap_err();
+        assert_eq!(err.kind, IpcErrorKind::Denied);
+        assert_eq!(fs::read_dir(&w.home).unwrap().count(), 0);
+    }
+
+    /// A junction needs no privilege on Windows, which is what makes it the
+    /// redirect worth testing there.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_in_place_of_a_scratch_folder_is_denied() {
+        fn junction(link: &Path, target: &Path) {
+            // `mklink` does not read the `\\?\` form.
+            let plain = |p: &Path| p.to_str().unwrap().trim_start_matches(r"\\?\").to_string();
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J", &plain(link), &plain(target)])
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
+
+        let w = world("junction-base");
+        junction(&w.scratch(), &w.home);
+        let err = create_scratch(&w.root, &w.notes).unwrap_err();
+        assert_eq!(err.kind, IpcErrorKind::Denied);
+        assert_eq!(fs::read_dir(&w.home).unwrap().count(), 0);
+        fs::remove_dir(w.scratch()).unwrap();
+
+        let w = world("junction-assets");
+        let (_, note) = w.note("");
+        junction(&w.scratch().join("assets"), &w.home);
+        for err in [
+            save_image(&w.root, &w.notes, &note, b"x", "png").unwrap_err(),
+            discard(&w.notes, &note, true).unwrap_err(),
+            create_scratch(&w.root, &w.notes).unwrap_err(),
+        ] {
+            assert_eq!(err.kind, IpcErrorKind::Denied, "{}", err.message);
+        }
+        assert_eq!(fs::read_dir(&w.home).unwrap().count(), 0);
+        fs::remove_dir(w.scratch().join("assets")).unwrap();
     }
 }

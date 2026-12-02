@@ -130,6 +130,8 @@ process that can reach the filesystem. Four layers, each assuming the others mig
 3. **The `marklet://` protocol canonicalizes** and rejects any path outside the document's
    directory or the vault root. Validation happens *after* canonicalization — checking a raw
    string for `..` first is a bypass waiting to happen.
+
+   One route sits beside that root: `__marklet_scratch__/` serves the temporary notes folder (`<temp dir>/marklet-scratch`), so a note's pasted images render without the note ever moving the root. It is narrower than the main route: images only, no link even one that stays inside, and the same canonicalize-then-contain check.
 4. **The capabilities file grants the frontend nothing** — no fs, no shell, no http. Every
    privileged action is a named, validated `#[tauri::command]`. An injected script can only
    call what the UI can call.
@@ -184,7 +186,10 @@ engine is asked to lay out markdown; both are asked to print a page the user can
 which is why the output matches it.
 
 Local images are inlined on the Rust side in both paths. The webview has no filesystem
-permission and does not grow one to export a file.
+permission and does not grow one to export a file. An image is inlined only when it resolves
+inside the root the image protocol serves (the vault root, else the document's folder, for a
+temporary note its scratch folder; `MD_HTML=1` uses the note's folder), and an absolute, rooted,
+`..`-escaping or link-redirected path is left as a broken link.
 
 ## Search without an index
 

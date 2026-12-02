@@ -113,6 +113,16 @@ export function computeSplice(before: string, after: string): Splice | null {
 }
 
 /**
+ * The editor's text in the file's own line endings, so it can be diffed against
+ * the baseline byte for byte. Only a pure CRLF baseline is converted.
+ */
+export function fileText(doc: string, baseline: string): string {
+  // shortcut: a file with mixed or lone-CR endings keeps today's LF behaviour, upgrade by mapping LF-space offsets back to raw bytes.
+  const crlf = baseline.includes('\r\n') && !/\r(?!\n)|(?<!\r)\n/.test(baseline);
+  return crlf ? doc.replace(/\n/g, '\r\n') : doc;
+}
+
+/**
  * Whether the editor's text is the text the file holds.
  *
  * CodeMirror joins lines with `\n` whatever the file used, so a CRLF baseline

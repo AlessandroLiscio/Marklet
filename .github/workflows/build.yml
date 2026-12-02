@@ -70,6 +70,15 @@ jobs:
         env:
           MARKLET_EDITION: ${{ matrix.edition }}
 
+      # The chunk budgets (mermaid pieces, katex, codemirror, hljs, boot CSS)
+      # are measured on the built dist/. Nothing else in CI ran this, so a
+      # mermaid major bump took one chunk from 652 to 1033 KiB unnoticed. Linux
+      # only: xz is on the runner, and the bundle is the same on every leg of an
+      # edition.
+      - name: Chunk budgets (npm run size)
+        if: matrix.name == 'linux-full'
+        run: npm run size
+
       # The one check that the thing actually starts.
       #
       # Everything else in this pipeline tests a part: the renderer against
