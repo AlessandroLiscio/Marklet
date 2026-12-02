@@ -67,7 +67,7 @@ impl Drop for Watch {
 /// debounce thread, not the notify callback thread; it must be cheap or hand
 /// off to somewhere that is (an `emit` to the webview qualifies).
 pub fn watch(path: &Path, on_change: impl Fn() + Send + 'static) -> Result<Watch, NotifyError> {
-    let (tx, rx) = mpsc::channel::<()>();
+    let (tx, rx) = mpsc::channel::<Instant>();
 
     let mut watcher = notify::recommended_watcher(move |res: Result<Event, NotifyError>| {
         if res.is_ok() {
@@ -75,7 +75,10 @@ pub fn watch(path: &Path, on_change: impl Fn() + Send + 'static) -> Result<Watch
             // events for one watched file, which is not a real scenario —
             // and an unbounded channel keeps the sender's `send` from ever
             // failing for a reason unrelated to "the receiver is gone".
-            let _ = tx.send(());
+            //
+            // Stamped here, when the event arrives, not when the debounce
+            // thread gets round to reading it: see `coalesce`.
+            let _ = tx.send(Instant::now());
         }
     })?;
     watcher.watch(path, RecursiveMode::NonRecursive)?;
@@ -88,8 +91,15 @@ pub fn watch(path: &Path, on_change: impl Fn() + Send + 'static) -> Result<Watch
     })
 }
 
-/// Turns a burst of `()` signals on `rx` into calls to `on_change`, at most
-/// one per `window` of silence.
+/// Turns a burst of signals on `rx`, each stamped with the moment its event
+/// arrived, into calls to `on_change`, at most one per `window` of silence.
+///
+/// Bursts are told apart by those stamps, not by when this thread reads them.
+/// A thread the OS descheduled past a deadline finds several signals queued at
+/// once; reading the clock instead would either split one save into two
+/// reloads (firing before draining) or merge the next save into the old burst
+/// (draining before firing). The stamps make the answer the same however late
+/// the thread runs.
 ///
 /// Split out from [`watch`] so the coalescing logic is testable on its own,
 /// fast and deterministically — driven by a plain channel instead of real
@@ -100,25 +110,32 @@ pub fn watch(path: &Path, on_change: impl Fn() + Send + 'static) -> Result<Watch
 ///
 /// Blocks the calling thread until `rx` disconnects, so callers run it on its
 /// own thread.
-fn coalesce(rx: &mpsc::Receiver<()>, window: Duration, mut on_change: impl FnMut()) {
+fn coalesce(rx: &mpsc::Receiver<Instant>, window: Duration, mut on_change: impl FnMut()) {
     // Block for the first signal of a new burst.
-    while rx.recv().is_ok() {
+    let mut next = rx.recv().ok();
+    while let Some(first) = next.take() {
         // Keep draining and pushing the deadline out on every further signal
-        // that arrives inside the window — this is what turns N raw events
-        // into exactly one callback instead of firing per event.
-        //
-        // A zero wait is still a read: if this thread was descheduled past
-        // the deadline, signals already queued are part of the burst, not a
-        // second one.
-        let mut deadline = Instant::now() + window;
+        // stamped inside the window — this is what turns N raw events into
+        // exactly one callback instead of firing per event. A zero wait is
+        // still a read, so signals already queued are always looked at.
+        let mut deadline = first + window;
         loop {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(()) => deadline = Instant::now() + window,
+                Ok(at) if at <= deadline => deadline = at + window,
+                // Stamped after a full window of silence: it opens the next
+                // burst, after this one's callback.
+                Ok(at) => {
+                    next = Some(at);
+                    break;
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => break,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
         }
         on_change();
+        if next.is_none() {
+            next = rx.recv().ok();
+        }
     }
 }
 
@@ -142,7 +159,7 @@ mod tests {
     /// The sender lives in the callback, so once the thread has been joined the
     /// channel holds every callback that ever fired.
     fn spawn_coalesce(
-        rx: mpsc::Receiver<()>,
+        rx: mpsc::Receiver<Instant>,
         window: Duration,
     ) -> (thread::JoinHandle<()>, mpsc::Receiver<()>) {
         let (called_tx, called_rx) = mpsc::channel();
@@ -154,52 +171,54 @@ mod tests {
         (handle, called_rx)
     }
 
-    #[test]
-    fn coalesces_a_burst_into_exactly_one_callback() {
+    /// Queues signals stamped at `offsets` from `start` before the debounce
+    /// thread exists, so the thread always finds them all at once: the stamps,
+    /// not the scheduler, decide the bursts. Returns how many callbacks fired,
+    /// waiting for the `expected` ones and counting any extra after the join.
+    fn callbacks_for(start: Instant, offsets_ms: &[u64], expected: usize) -> usize {
         let (tx, rx) = mpsc::channel();
-
-        // Simulate a save's write + rename + chmod: three raw signals, all
-        // queued before the thread starts so they are in one burst however the
-        // OS schedules it.
-        for _ in 0..3 {
-            tx.send(()).unwrap();
+        for ms in offsets_ms {
+            tx.send(start + Duration::from_millis(*ms)).unwrap();
         }
         let (handle, called) = spawn_coalesce(rx, TEST_WINDOW);
-
-        called
-            .recv_timeout(HANG_GUARD)
-            .expect("the burst's callback");
-
+        for n in 1..=expected {
+            called
+                .recv_timeout(HANG_GUARD)
+                .unwrap_or_else(|_| panic!("callback {n} of {expected}"));
+        }
         drop(tx);
         handle.join().unwrap();
-        assert_eq!(
-            called.iter().count(),
-            0,
-            "one burst, one callback, and none extra on shutdown"
-        );
+        expected + called.iter().count()
+    }
+
+    #[test]
+    fn coalesces_a_burst_into_exactly_one_callback() {
+        // A save's write + rename + chmod: three raw events a few ms apart,
+        // well inside the debounce window.
+        assert_eq!(callbacks_for(Instant::now(), &[0, 5, 10], 1), 1);
+    }
+
+    #[test]
+    fn a_burst_longer_than_the_window_is_one_callback_while_its_gaps_are_shorter() {
+        // 90 ms end to end, never 30 ms of silence: every event pushes the
+        // deadline out.
+        assert_eq!(callbacks_for(Instant::now(), &[0, 25, 50, 75, 90], 1), 1);
     }
 
     #[test]
     fn a_thread_that_runs_late_does_not_split_a_burst() {
-        let (tx, rx) = mpsc::channel();
-        for _ in 0..3 {
-            tx.send(()).unwrap();
-        }
-        // A zero window is the limit case of a thread descheduled past its
-        // deadline: the window is over before the first signal is looked at.
-        let (handle, called) = spawn_coalesce(rx, Duration::ZERO);
+        // Stamped a second ago: every deadline of this burst has passed before
+        // the thread reads its first signal.
+        let past = Instant::now() - Duration::from_secs(1);
+        assert_eq!(callbacks_for(past, &[0, 5, 10], 1), 1);
+    }
 
-        called
-            .recv_timeout(HANG_GUARD)
-            .expect("the burst's callback");
-
-        drop(tx);
-        handle.join().unwrap();
-        assert_eq!(
-            called.iter().count(),
-            0,
-            "signals already queued stay in the burst"
-        );
+    #[test]
+    fn a_thread_that_runs_late_does_not_merge_the_next_save() {
+        // Two saves 100 ms apart, both already queued when the thread runs:
+        // the second opens its own burst.
+        let past = Instant::now() - Duration::from_secs(1);
+        assert_eq!(callbacks_for(past, &[0, 5, 100, 105], 2), 2);
     }
 
     #[test]
@@ -212,7 +231,7 @@ mod tests {
         // shorten it, so this proves the debounce without racing the scheduler.
         for burst in ["first", "second"] {
             let sent = Instant::now();
-            tx.send(()).unwrap();
+            tx.send(sent).unwrap();
             // Waiting for the first callback is also what separates the two
             // bursts.
             called
