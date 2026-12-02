@@ -13,7 +13,8 @@
    * than push it.
    *
    * Self-contained: it owns its own open state and resolves `#doc` and
-   * `:root` itself, so `app.svelte` mounts it with no props.
+   * `:root` itself. The one thing it asks of `app.svelte` is leave to restart
+   * for an update, because only the shell knows what is unsaved.
    *
    * Typeface and palette are full-edition-only controls, eliminated from the
    * lite bundle at compile time by `if (__MARKLET_EDITION__ === 'full')` —
@@ -24,6 +25,13 @@
   import type { UpdateInfo } from '../ipc';
   import type { Density, Palette, Settings, Theme, Typeface } from '../ipc';
   import { applySettingsToRoot, clampZoom, DEFAULT_SETTINGS, PALETTE_HUES, MEASURE_MAX, MEASURE_MIN, preserveScrollAcrossReflow, ZOOM_MAX, ZOOM_MIN, ZOOM_STEP } from './model';
+
+  interface Props {
+    /** Settles unsaved text before a restart. `false` — also with no wiring — aborts it. */
+    beforeInstall?: () => Promise<boolean>;
+  }
+
+  let { beforeInstall = async () => false }: Props = $props();
 
   const EDITION: 'lite' | 'full' = __MARKLET_EDITION__;
 
@@ -180,8 +188,12 @@
 
   async function installNow(): Promise<void> {
     updateBusy = true;
-    updateStatus = 'Downloading and verifying…';
     try {
+      if (!(await beforeInstall())) {
+        updateBusy = false;
+        return;
+      }
+      updateStatus = 'Downloading and verifying…';
       await installUpdate();
     } catch (err) {
       updateStatus = `Update failed: ${(err as { message?: string })?.message ?? err}`;

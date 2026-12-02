@@ -88,7 +88,7 @@ npm pack <pkg> --pack-destination /tmp >/dev/null && \
   tar -xOf /tmp/<pkg>-*.tgz | xz -9 | wc -c
 
 # What a built chunk costs
-xz -9c dist/assets/mermaid-*.js | wc -c
+xz -9c dist/assets/<chunk>-*.js | wc -c
 
 # The boot stylesheet, against the 6 KiB gate. Build first — this measures
 # what ships, not the source, which is ~3x larger because of its comments.
