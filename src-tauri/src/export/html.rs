@@ -41,6 +41,7 @@
 //! never touches a webview itself — so it stays in the same tauri-free
 //! module rather than fork the file in two.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -54,8 +55,13 @@ use crate::webpath::{guess_mime, percent_decode};
 /// directory. A reference that cannot be read or is refused (missing file,
 /// permission error, outside the directory) is left as the original `src` —
 /// best effort, not a hard failure, since the alternative is refusing to
-/// export a whole document over one broken image.
+/// export a whole document over one broken image. An image over the size caps
+/// ([`Caps::DEFAULT`]) is refused the same way and stays as the original `src`.
 pub fn export_file(path: &Path) -> Result<String, ExportError> {
+    export_file_capped(path, &Caps::DEFAULT)
+}
+
+fn export_file_capped(path: &Path, caps: &Caps) -> Result<String, ExportError> {
     let bytes = std::fs::read(path).map_err(|source| ExportError::Read {
         path: path.to_path_buf(),
         source,
@@ -64,7 +70,7 @@ pub fn export_file(path: &Path) -> Result<String, ExportError> {
     let doc = render::render(&bytes, RenderOpts::default());
     let base_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
     let body = match base_dir {
-        Some(dir) => inline_local_images(&doc.html, dir, dir, None),
+        Some(dir) => inline_local_images(&doc.html, dir, dir, None, caps),
         None => doc.html,
     };
 
@@ -94,11 +100,13 @@ pub struct AppImages<'a> {
 ///    `data:` URIs, exactly like [`export_file`], resolved against
 ///    `base_dir`, and only when both `base_dir` and `root` are given: a file
 ///    that does not resolve inside `root` stays a broken link, and so does one
-///    that is not an image. A `src` that starts with `app.prefix` (the address
+///    that is not an image, and so does one over the size caps (one file at most
+///    25 MiB, 100 MiB of raw image bytes in all, counted for every `<img>` that
+///    is emitted). A `src` that starts with `app.prefix` (the address
 ///    the app wrote for an image it rendered) is read through `app.resolve`
 ///    instead, relative to the served root and never to `base_dir`; one that
-///    does not resolve to an allowed image has its `src` emptied, so the alt
-///    text shows and no app address is left in the file;
+///    does not resolve to an allowed image, or is over a cap, has its `src`
+///    emptied, so the alt text shows and no app address is left in the file;
 /// 2. adds `extra_css`, verbatim, to the document's inlined `<style>` — this
 ///    is where the caller puts whatever stylesheet KaTeX's rendering needed
 ///    (its generated markup depends on KaTeX's own CSS to lay out correctly;
@@ -118,8 +126,28 @@ pub fn assemble_standalone(
     root: Option<&Path>,
     app: Option<&AppImages>,
 ) -> String {
+    assemble_capped(
+        title,
+        enriched_body_html,
+        extra_css,
+        base_dir,
+        root,
+        app,
+        &Caps::DEFAULT,
+    )
+}
+
+fn assemble_capped(
+    title: &str,
+    enriched_body_html: &str,
+    extra_css: &str,
+    base_dir: Option<&Path>,
+    root: Option<&Path>,
+    app: Option<&AppImages>,
+    caps: &Caps,
+) -> String {
     let body = match (base_dir, root) {
-        (Some(dir), Some(root)) => inline_local_images(enriched_body_html, dir, root, app),
+        (Some(dir), Some(root)) => inline_local_images(enriched_body_html, dir, root, app, caps),
         _ => enriched_body_html.to_string(),
     };
     standalone_document(title, &body, Some(extra_css))
@@ -238,17 +266,20 @@ article.marklet-export blockquote {
 /// Finds every `<img ...src="...">` tag and, for a local (non-URL, non-`data:`)
 /// `src`, rewrites it to a `data:` URI holding the file's own bytes. Only a file
 /// that resolves inside `root` is read; the markdown, and for the GUI export the
-/// webview-supplied body, is untrusted.
+/// webview-supplied body, is untrusted. The images share one [`Inliner`], so
+/// `caps` bound the whole document and a file used twice is read once.
 fn inline_local_images(
     html: &str,
     base_dir: &Path,
     root: &Path,
     app: Option<&AppImages>,
+    caps: &Caps,
 ) -> String {
     let Ok(root) = crate::webpath::canonicalize(root) else {
         return html.to_string();
     };
     let root = root.as_path();
+    let mut inliner = Inliner::new(caps);
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
 
@@ -257,14 +288,20 @@ fn inline_local_images(
         let from_tag = &rest[tag_start..];
         let tag_len = from_tag.find('>').map(|i| i + 1).unwrap_or(from_tag.len());
         let tag = &from_tag[..tag_len];
-        out.push_str(&rewrite_img_tag(tag, base_dir, root, app));
+        out.push_str(&rewrite_img_tag(tag, base_dir, root, app, &mut inliner));
         rest = &from_tag[tag_len..];
     }
     out.push_str(rest);
     out
 }
 
-fn rewrite_img_tag(tag: &str, base_dir: &Path, root: &Path, app: Option<&AppImages>) -> String {
+fn rewrite_img_tag(
+    tag: &str,
+    base_dir: &Path,
+    root: &Path,
+    app: Option<&AppImages>,
+    inliner: &mut Inliner,
+) -> String {
     const SRC_ATTR: &str = "src=\"";
 
     let Some(attr_start) = tag.find(SRC_ATTR) else {
@@ -286,7 +323,7 @@ fn rewrite_img_tag(tag: &str, base_dir: &Path, root: &Path, app: Option<&AppImag
         None if is_remote_or_data(&src) => return tag.to_string(),
         None => relative_image(&src, base_dir),
     };
-    let data_uri = found.and_then(|file| data_uri_of(&file, root));
+    let data_uri = found.and_then(|file| inliner.data_uri(&file, root));
 
     let replacement = match (data_uri.as_deref(), app_rest.is_some()) {
         (Some(uri), _) => uri,
@@ -328,16 +365,77 @@ fn relative_image(src: &str, base_dir: &Path) -> Option<PathBuf> {
     crate::webpath::canonicalize(&base_dir.join(relative)).ok()
 }
 
-/// The `data:` URI of `file`: an image, inside `root`, read without following a
-/// link in its last component. A file of any other type is not inlined whatever
-/// its name, and an unreadable image does not fail the whole export.
-fn data_uri_of(file: &Path, root: &Path) -> Option<String> {
-    let mime = guess_mime(file);
-    if mime == "application/octet-stream" || !file.starts_with(root) || !file.is_file() {
-        return None;
+/// The size limits of one export.
+struct Caps {
+    /// The largest image file that is inlined, in bytes.
+    file: u64,
+    /// The most raw image bytes one document may inline, counted for every
+    /// `<img>` it emits: the output repeats a data URI each time it is used.
+    total: u64,
+}
+
+impl Caps {
+    const DEFAULT: Caps = Caps {
+        file: 25 << 20,
+        total: 100 << 20,
+    };
+}
+
+/// What one export has inlined so far.
+struct Inliner<'a> {
+    caps: &'a Caps,
+    /// Raw image bytes emitted so far, against `caps.total`.
+    used: u64,
+    /// Each file's data URI and raw length, or `None` when it was refused or
+    /// unreadable, by canonical path. A file is read once per export: a later
+    /// use gets the same answer even if the file changes meanwhile.
+    cache: HashMap<PathBuf, Option<(String, u64)>>,
+}
+
+impl<'a> Inliner<'a> {
+    fn new(caps: &'a Caps) -> Self {
+        Inliner {
+            caps,
+            used: 0,
+            cache: HashMap::new(),
+        }
     }
-    let bytes = crate::scratch::read_leaf(file).ok()?;
-    Some(format!("data:{mime};base64,{}", base64_encode(&bytes)))
+
+    /// The `data:` URI of `file`: an image, inside `root`, read without following
+    /// a link in its last component. A file of any other type is not inlined
+    /// whatever its name, an unreadable image does not fail the whole export, and
+    /// neither does one over the file cap or that no longer fits the total: all
+    /// give `None`. `file` is a canonical path (both resolvers return one).
+    fn data_uri(&mut self, file: &Path, root: &Path) -> Option<String> {
+        let mime = guess_mime(file);
+        if mime == "application/octet-stream" || !file.starts_with(root) || !file.is_file() {
+            return None;
+        }
+        // `used <= total` always holds: only a length that fits is added.
+        let left = self.caps.total - self.used;
+        let (uri, len) = match self.cache.get(file) {
+            Some(known) => known.as_ref()?,
+            None => {
+                let max = self.caps.file.min(left);
+                let read = crate::scratch::read_leaf_capped(file, max)
+                    .ok()
+                    .map(|bytes| {
+                        let uri = format!("data:{mime};base64,{}", base64_encode(&bytes));
+                        (uri, bytes.len() as u64)
+                    });
+                self.cache
+                    .entry(file.to_path_buf())
+                    .or_insert(read)
+                    .as_ref()?
+            }
+        };
+        // Counted at every use, a cached one included: the output holds the URI again.
+        if *len > left {
+            return None;
+        }
+        self.used += len;
+        Some(uri.clone())
+    }
 }
 
 /// An HTML entity (`&lt;`, `&#46;`) left in a path. A bare `&` is a file name's.
@@ -757,12 +855,17 @@ mod tests {
 
     /// What `export_html` builds for a saved document: the plain route over `root`.
     fn export_plain(t: &Tree, prefix: &str, src: &str, root: &Path) -> String {
+        export_plain_capped(t, prefix, &img(src), root, &Caps::DEFAULT)
+    }
+
+    /// The same for any body, under `caps`.
+    fn export_plain_capped(t: &Tree, prefix: &str, body: &str, root: &Path, caps: &Caps) -> String {
         let resolve = |rest: &str| crate::protocol::resolve(root, rest).ok();
         let app = AppImages {
             prefix,
             resolve: &resolve,
         };
-        assemble_standalone("Doc", &img(src), "", Some(&t.sub), Some(root), Some(&app))
+        assemble_capped("Doc", body, "", Some(&t.sub), Some(root), Some(&app), caps)
     }
 
     /// The same for a temporary note: the scratch route over its own folder.
@@ -1050,5 +1153,122 @@ mod tests {
             );
             assert!(!inlined(&html));
         }
+    }
+
+    // Size caps. The files here are a few bytes: the caps are small instead.
+
+    const PNG_LEN: u64 = PNG.len() as u64;
+
+    fn caps(file: u64, total: u64) -> Caps {
+        Caps { file, total }
+    }
+
+    /// `body` through `assemble_capped` over `t.sub`, no app address.
+    fn capped(t: &Tree, body: &str, caps: &Caps) -> String {
+        assemble_capped("Doc", body, "", Some(&t.sub), Some(&t.sub), None, caps)
+    }
+
+    fn data_uris(html: &str) -> usize {
+        html.matches("data:image/png;base64,").count()
+    }
+
+    #[test]
+    fn a_relative_image_over_the_file_cap_stays_as_written() {
+        let t = tree("cap-relative");
+        let body = img("ok.png");
+
+        let html = capped(&t, &body, &caps(PNG_LEN - 1, u64::MAX));
+        assert!(!inlined(&html), "{html}");
+        assert!(html.contains(r#"src="ok.png""#), "{html}");
+
+        // The cap itself is allowed.
+        assert!(inlined(&capped(&t, &body, &caps(PNG_LEN, u64::MAX))));
+    }
+
+    #[test]
+    fn an_app_image_over_the_file_cap_is_emptied_and_one_at_it_is_inlined() {
+        let t = tree("cap-app");
+        for prefix in PREFIXES {
+            let body = img(&format!("{prefix}sub/ok.png"));
+            let over = export_plain_capped(&t, prefix, &body, &t.vault, &caps(PNG_LEN - 1, 1000));
+            assert!(emptied(&over), "{prefix}: {over}");
+            let at = export_plain_capped(&t, prefix, &body, &t.vault, &caps(PNG_LEN, 1000));
+            assert!(inlined(&at), "{prefix}: {at}");
+        }
+    }
+
+    #[test]
+    fn once_the_total_is_spent_later_images_are_not_inlined() {
+        let t = tree("cap-total");
+        for name in ["b.png", "c.png"] {
+            std::fs::write(t.sub.join(name), PNG).unwrap();
+        }
+        // Over the file cap, so refused and not counted against the total.
+        std::fs::write(t.sub.join("big.png"), [9u8; 30]).unwrap();
+        let body = [img("big.png"), img("ok.png"), img("b.png"), img("c.png")].concat();
+
+        let html = capped(&t, &body, &caps(15, 2 * PNG_LEN));
+
+        assert_eq!(data_uris(&html), 2, "{html}");
+        assert!(html.contains(r#"src="big.png""#), "{html}");
+        assert!(html.contains(r#"src="c.png""#), "{html}");
+        assert!(!html.contains(r#"src="ok.png""#) && !html.contains(r#"src="b.png""#));
+    }
+
+    #[test]
+    fn a_repeated_image_counts_against_the_total_every_time_it_is_emitted() {
+        let t = tree("cap-repeat");
+        let body = img("ok.png").repeat(3);
+
+        let html = capped(&t, &body, &caps(100, 2 * PNG_LEN + 3));
+
+        assert_eq!(data_uris(&html), 2, "{html}");
+        assert_eq!(html.matches(r#"src="ok.png""#).count(), 1, "{html}");
+    }
+
+    #[test]
+    fn an_app_image_that_no_longer_fits_the_total_is_emptied() {
+        let t = tree("cap-total-app");
+        let body = img(&format!("{WINDOWS_PREFIX}sub/ok.png")).repeat(2);
+        let html = export_plain_capped(&t, WINDOWS_PREFIX, &body, &t.vault, &caps(100, PNG_LEN));
+        assert_eq!(data_uris(&html), 1, "{html}");
+        assert!(!html.contains("localhost"), "{html}");
+        assert_eq!(html.matches(r#"src="""#).count(), 1, "{html}");
+    }
+
+    #[test]
+    fn a_repeated_image_is_read_once() {
+        let t = tree("cap-cache");
+        let file = t.sub.join("ok.png");
+        let caps = Caps::DEFAULT;
+        let mut inliner = Inliner::new(&caps);
+
+        let first = inliner.data_uri(&file, &t.sub).unwrap();
+        // Same length, other bytes: a second read would give another URI.
+        std::fs::write(
+            &file,
+            [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3],
+        )
+        .unwrap();
+        let second = inliner.data_uri(&file, &t.sub).unwrap();
+
+        assert_eq!(first, second);
+        assert_eq!(inliner.used, 2 * PNG_LEN);
+    }
+
+    #[test]
+    fn export_file_applies_the_caps() {
+        let t = tree("cap-cli");
+        let md = t.sub.join("doc.md");
+        std::fs::write(&md, "![](ok.png)\n").unwrap();
+
+        let over = export_file_capped(&md, &caps(PNG_LEN - 1, u64::MAX)).unwrap();
+        assert!(
+            !inlined(&over) && over.contains(r#"src="ok.png""#),
+            "{over}"
+        );
+
+        let at = export_file_capped(&md, &caps(PNG_LEN, PNG_LEN)).unwrap();
+        assert!(inlined(&at), "{at}");
     }
 }

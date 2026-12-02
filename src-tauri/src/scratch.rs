@@ -51,6 +51,39 @@ fn not_a_plain_file() -> io::Error {
 ///
 /// What is judged is the **open handle**, which a later swap cannot change.
 pub fn read_leaf(path: &Path) -> io::Result<Vec<u8>> {
+    let (mut file, _) = open_leaf(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// [`read_leaf`] for a file of at most `max` bytes: a longer one is refused
+/// before it is read, and so is one that grows past `max` while it is read.
+pub fn read_leaf_capped(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    let (file, len) = open_leaf(path)?;
+    if len > max {
+        return Err(too_large());
+    }
+    read_capped(file, max)
+}
+
+/// Everything `reader` holds, refused when it is more than `max` bytes.
+fn read_capped(reader: impl Read, max: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    // One byte past the cap tells a file that grew from one that fits exactly.
+    reader.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+fn too_large() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "file is too large")
+}
+
+/// The open handle of a plain file, and its length when it was opened.
+fn open_leaf(path: &Path) -> io::Result<(fs::File, u64)> {
     let before = fs::symlink_metadata(path)?;
     if !is_plain_file(&before) {
         return Err(not_a_plain_file());
@@ -65,7 +98,7 @@ pub fn read_leaf(path: &Path) -> io::Result<Vec<u8>> {
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let mut file = options.open(path)?;
+    let file = options.open(path)?;
 
     let opened = file.metadata()?;
     if !is_plain_file(&opened) {
@@ -80,9 +113,7 @@ pub fn read_leaf(path: &Path) -> io::Result<Vec<u8>> {
         }
     }
 
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
+    Ok((file, opened.len()))
 }
 
 /// Creates the next empty `Untitled-N.md` in `dir`.
@@ -578,6 +609,36 @@ mod tests {
         );
         // Already gone is not a failure: the answer was "do not keep it".
         delete_note(&scratch.join("Untitled-1.md")).unwrap();
+    }
+
+    #[test]
+    fn read_leaf_still_reads_a_whole_file() {
+        let file = sandbox("leaf-whole").join("home/whole.bin");
+        let bytes: Vec<u8> = (0..=255).collect();
+        fs::write(&file, &bytes).unwrap();
+        assert_eq!(read_leaf(&file).unwrap(), bytes);
+    }
+
+    #[test]
+    fn read_leaf_capped_refuses_a_file_over_the_cap_and_reads_one_at_it() {
+        let file = sandbox("leaf-capped").join("home/twenty.bin");
+        fs::write(&file, [7u8; 20]).unwrap();
+
+        assert_eq!(read_leaf_capped(&file, 20).unwrap(), [7u8; 20]);
+        assert_eq!(read_leaf_capped(&file, u64::MAX).unwrap(), [7u8; 20]);
+        assert!(read_leaf_capped(&file, 19).is_err());
+        assert!(read_leaf_capped(&file, 0).is_err());
+    }
+
+    #[test]
+    fn a_read_that_returns_more_than_the_cap_is_refused() {
+        // A file that grew after its length was checked: the reader holds more
+        // than the cap, and the cap is the end of what is read.
+        let grown = [1u8; 11];
+        assert!(read_capped(&grown[..], 10).is_err());
+        assert_eq!(read_capped(&grown[..], 11).unwrap(), grown);
+        // `max + 1` must not overflow.
+        assert_eq!(read_capped(&grown[..], u64::MAX).unwrap(), grown);
     }
 
     #[cfg(unix)]

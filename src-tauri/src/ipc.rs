@@ -1700,30 +1700,39 @@ fn print_platform_pdf(
 /// document without them, which is what `MD_HTML=1` gets and why the two paths
 /// exist separately. Images are inlined here, in Rust, against the document's
 /// own directory: the webview cannot read the filesystem and must not start.
+///
+/// Runs off the main thread: reading and encoding the images and writing the file
+/// can take long, and a synchronous command would freeze the window meanwhile.
+/// The images are capped (`export/html.rs`): one over a cap is left out, not an
+/// error.
 #[tauri::command(rename_all = "snake_case")]
-pub fn export_html(
+pub async fn export_html(
+    app: tauri::AppHandle,
     path: String,
     body_html: String,
     extra_css: String,
     target: Option<String>,
-    root: tauri::State<'_, AssetRoot>,
-    notes: tauri::State<'_, ScratchNotes>,
-    picked: tauri::State<'_, PickedSave>,
 ) -> Result<String, IpcError> {
-    let resolved = export_source(&root, &notes, &PathBuf::from(path), target.is_some())?;
-    let target = export_destination(&resolved, "html", target, &picked)?;
+    blocking(move || {
+        let root = app.state::<AssetRoot>();
+        let notes = app.state::<ScratchNotes>();
+        let picked = app.state::<PickedSave>();
+        let resolved = export_source(&root, &notes, &PathBuf::from(path), target.is_some())?;
+        let target = export_destination(&resolved, "html", target, &picked)?;
 
-    let document = assemble_export(&root, &notes, &resolved, &body_html, &extra_css);
+        let document = assemble_export(&root, &notes, &resolved, &body_html, &extra_css);
 
-    std::fs::write(&target, document).map_err(|e| {
-        IpcError::new(
-            IpcErrorKind::Io,
-            format!("could not write the export: {e}"),
-            Some(&target),
-        )
-    })?;
+        std::fs::write(&target, document).map_err(|e| {
+            IpcError::new(
+                IpcErrorKind::Io,
+                format!("could not write the export: {e}"),
+                Some(&target),
+            )
+        })?;
 
-    Ok(target.display().to_string())
+        Ok(target.display().to_string())
+    })
+    .await
 }
 /// Opens `url` in the user's browser.
 ///
