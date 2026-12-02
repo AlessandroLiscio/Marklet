@@ -1,4 +1,5 @@
 // @vitest-environment node
+// @ts-nocheck -- @types/node is not a dependency of this project, and this test only drives a node script.
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
