@@ -49,8 +49,9 @@ use crate::render::{self, RenderOpts};
 /// Renders `path` to a standalone HTML document.
 ///
 /// Local image references in the markdown are resolved relative to `path`'s
-/// parent directory and inlined as `data:` URIs. A reference that cannot be
-/// read (missing file, permission error) is left as the original `src` —
+/// parent directory and inlined as `data:` URIs, provided they stay inside that
+/// directory. A reference that cannot be read or is refused (missing file,
+/// permission error, outside the directory) is left as the original `src` —
 /// best effort, not a hard failure, since the alternative is refusing to
 /// export a whole document over one broken image.
 pub fn export_file(path: &Path) -> Result<String, ExportError> {
@@ -62,7 +63,7 @@ pub fn export_file(path: &Path) -> Result<String, ExportError> {
     let doc = render::render(&bytes, RenderOpts::default());
     let base_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
     let body = match base_dir {
-        Some(dir) => inline_local_images(&doc.html, dir),
+        Some(dir) => inline_local_images(&doc.html, dir, dir),
         None => doc.html,
     };
 
@@ -82,7 +83,8 @@ pub fn export_file(path: &Path) -> Result<String, ExportError> {
 ///
 /// 1. inlines local (non-`http(s)`, non-`data:`) `<img src>` references as
 ///    `data:` URIs, exactly like [`export_file`], resolved against
-///    `base_dir` when given;
+///    `base_dir`, and only when both `base_dir` and `root` are given: a file
+///    that does not resolve inside `root` stays a broken link;
 /// 2. adds `extra_css`, verbatim, to the document's inlined `<style>` — this
 ///    is where the caller puts whatever stylesheet KaTeX's rendering needed
 ///    (its generated markup depends on KaTeX's own CSS to lay out correctly;
@@ -99,10 +101,11 @@ pub fn assemble_standalone(
     enriched_body_html: &str,
     extra_css: &str,
     base_dir: Option<&Path>,
+    root: Option<&Path>,
 ) -> String {
-    let body = match base_dir {
-        Some(dir) => inline_local_images(enriched_body_html, dir),
-        None => enriched_body_html.to_string(),
+    let body = match (base_dir, root) {
+        (Some(dir), Some(root)) => inline_local_images(enriched_body_html, dir, root),
+        _ => enriched_body_html.to_string(),
     };
     standalone_document(title, &body, Some(extra_css))
 }
@@ -218,8 +221,14 @@ article.marklet-export blockquote {
 "#;
 
 /// Finds every `<img ...src="...">` tag and, for a local (non-URL, non-`data:`)
-/// `src`, rewrites it to a `data:` URI holding the file's own bytes.
-fn inline_local_images(html: &str, base_dir: &Path) -> String {
+/// `src`, rewrites it to a `data:` URI holding the file's own bytes. Only a file
+/// that resolves inside `root` is read; the markdown, and for the GUI export the
+/// webview-supplied body, is untrusted.
+fn inline_local_images(html: &str, base_dir: &Path, root: &Path) -> String {
+    let Ok(root) = crate::webpath::canonicalize(root) else {
+        return html.to_string();
+    };
+    let root = root.as_path();
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
 
@@ -228,14 +237,14 @@ fn inline_local_images(html: &str, base_dir: &Path) -> String {
         let from_tag = &rest[tag_start..];
         let tag_len = from_tag.find('>').map(|i| i + 1).unwrap_or(from_tag.len());
         let tag = &from_tag[..tag_len];
-        out.push_str(&rewrite_img_tag(tag, base_dir));
+        out.push_str(&rewrite_img_tag(tag, base_dir, root));
         rest = &from_tag[tag_len..];
     }
     out.push_str(rest);
     out
 }
 
-fn rewrite_img_tag(tag: &str, base_dir: &Path) -> String {
+fn rewrite_img_tag(tag: &str, base_dir: &Path, root: &Path) -> String {
     const SRC_ATTR: &str = "src=\"";
 
     let Some(attr_start) = tag.find(SRC_ATTR) else {
@@ -251,9 +260,22 @@ fn rewrite_img_tag(tag: &str, base_dir: &Path) -> String {
         return tag.to_string();
     }
 
-    let resolved = base_dir.join(percent_decode(src));
-    let Ok(bytes) = std::fs::read(&resolved) else {
-        // Best effort: a missing local image should not fail the whole
+    // Same refusals as the image protocol (`protocol::resolve`), before the disk
+    // is touched so a UNC path never reaches the network. A refused image stays
+    // a broken link, like a missing one.
+    let decoded = percent_decode(src);
+    let relative = Path::new(&decoded);
+    if relative.has_root() || relative.is_absolute() || decoded.contains(':') {
+        return tag.to_string();
+    }
+    let Ok(resolved) = crate::webpath::canonicalize(&base_dir.join(relative)) else {
+        return tag.to_string();
+    };
+    if !resolved.starts_with(root) || !resolved.is_file() {
+        return tag.to_string();
+    }
+    let Ok(bytes) = crate::scratch::read_leaf(&resolved) else {
+        // Best effort: an unreadable local image should not fail the whole
         // export, it should just stay a broken link, same as it already
         // would be in any browser.
         return tag.to_string();
@@ -491,7 +513,7 @@ mod tests {
 
     #[test]
     fn assemble_standalone_preserves_real_katex_and_svg_markup_verbatim() {
-        let html = assemble_standalone("Doc", ENRICHED_BODY, FAKE_KATEX_CSS, None);
+        let html = assemble_standalone("Doc", ENRICHED_BODY, FAKE_KATEX_CSS, None, None);
 
         assert!(
             html.contains(r#"<span class="katex">"#),
@@ -505,7 +527,7 @@ mod tests {
 
     #[test]
     fn assemble_standalone_never_reintroduces_the_headless_placeholder_shapes() {
-        let html = assemble_standalone("Doc", ENRICHED_BODY, FAKE_KATEX_CSS, None);
+        let html = assemble_standalone("Doc", ENRICHED_BODY, FAKE_KATEX_CSS, None, None);
 
         // The two shapes export_file() emits when it cannot render math or
         // Mermaid (see render/mod.rs's own placeholder tests). A regression
@@ -522,7 +544,7 @@ mod tests {
 
     #[test]
     fn assemble_standalone_carries_the_extra_css_and_makes_zero_network_requests() {
-        let html = assemble_standalone("Doc", ENRICHED_BODY, FAKE_KATEX_CSS, None);
+        let html = assemble_standalone("Doc", ENRICHED_BODY, FAKE_KATEX_CSS, None, None);
 
         assert!(
             html.contains("KaTeX_Main"),
@@ -544,7 +566,7 @@ mod tests {
         std::fs::write(dir.join("img/pixel.png"), png_bytes).unwrap();
 
         let body = r#"<img src="./img/pixel.png" alt="">"#;
-        let html = assemble_standalone("Doc", body, "", Some(&dir));
+        let html = assemble_standalone("Doc", body, "", Some(&dir), Some(&dir));
 
         assert!(
             html.contains("data:image/png;base64,"),
@@ -571,5 +593,171 @@ mod tests {
             "the headless path must document why math/Mermaid are unrendered here, got: {html}"
         );
         assert!(html.contains("data-tex=\"E = mc^2\""));
+    }
+
+    // Containment: an image is inlined only from inside the root. Layout, with
+    // the root being `vault/sub` unless a test says `vault`:
+    //   vault/sub/ok.png   vault/assets/pic.png   vault/secret.png
+    //   outside.png        out/s.png
+
+    const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 7, 7, 7];
+
+    struct Tree {
+        base: PathBuf,
+        vault: PathBuf,
+        sub: PathBuf,
+    }
+
+    fn tree(name: &str) -> Tree {
+        let base = crate::webpath::canonicalize(&temp_dir(name)).unwrap();
+        let vault = base.join("vault");
+        let sub = vault.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(vault.join("assets")).unwrap();
+        std::fs::create_dir_all(base.join("out")).unwrap();
+        for file in [
+            sub.join("ok.png"),
+            vault.join("assets/pic.png"),
+            vault.join("secret.png"),
+            base.join("outside.png"),
+            base.join("out/s.png"),
+        ] {
+            std::fs::write(file, PNG).unwrap();
+        }
+        Tree { base, vault, sub }
+    }
+
+    fn img(src: &str) -> String {
+        format!(r#"<img src="{src}" alt="">"#)
+    }
+
+    fn inlined(html: &str) -> bool {
+        html.contains("data:image/png;base64,")
+    }
+
+    /// Every spelling that must not reach `vault/secret.png` from `vault/sub`.
+    fn escapes(t: &Tree) -> Vec<String> {
+        let secret = t.vault.join("secret.png");
+        let plain = secret.to_str().unwrap().trim_start_matches(r"\\?\");
+        let slashed = plain.replace('\\', "/");
+        let mut srcs = vec![
+            "../secret.png".to_string(),
+            "%2e%2e/secret.png".to_string(),
+            "%2E%2E%2fsecret.png".to_string(),
+            secret.display().to_string(),
+            "/secret.png".to_string(),
+            r"\\127.0.0.1\x\y.png".to_string(),
+            format!("file:///{}", slashed.trim_start_matches('/')),
+        ];
+        if cfg!(windows) {
+            srcs.push(slashed.replace(':', "%3A"));
+        }
+        srcs
+    }
+
+    /// A link from inside `dir` to `target`, named `name`.
+    fn link(dir: &Path, name: &str, target: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, dir.join(name)).unwrap();
+        // A junction needs no privilege on Windows; `mklink` does not read the
+        // `\\?\` form.
+        #[cfg(windows)]
+        {
+            let plain = |p: &Path| p.to_str().unwrap().trim_start_matches(r"\\?\").to_string();
+            let made = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &plain(&dir.join(name)),
+                    &plain(target),
+                ])
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
+    }
+
+    #[test]
+    fn assemble_standalone_refuses_every_path_that_leaves_the_root() {
+        let t = tree("contain-assemble");
+        for src in escapes(&t) {
+            let body = img(&src);
+            let html = assemble_standalone("Doc", &body, "", Some(&t.sub), Some(&t.sub));
+            assert!(!inlined(&html), "{src} was inlined");
+            let untouched = assemble_standalone("Doc", &body, "", None, None);
+            assert_eq!(html, untouched, "{src} changed the tag");
+        }
+    }
+
+    #[test]
+    fn export_file_refuses_every_path_that_leaves_the_note_folder() {
+        let t = tree("contain-export");
+        let md = t.sub.join("doc.md");
+        let mut srcs = escapes(&t);
+        srcs.push("../assets/pic.png".to_string());
+        for src in srcs {
+            std::fs::write(&md, format!("{}\n", img(&src))).unwrap();
+            let html = export_file(&md).unwrap();
+            assert!(!inlined(&html), "{src} was inlined");
+        }
+    }
+
+    #[test]
+    fn a_link_pointing_out_of_the_root_is_refused() {
+        let t = tree("contain-link");
+        link(&t.sub, "link", &t.base.join("out"));
+
+        let body = img("link/s.png");
+        let html = assemble_standalone("Doc", &body, "", Some(&t.sub), Some(&t.sub));
+        assert!(!inlined(&html), "assemble_standalone followed the link");
+
+        let md = t.sub.join("doc.md");
+        std::fs::write(&md, format!("{body}\n")).unwrap();
+        assert!(
+            !inlined(&export_file(&md).unwrap()),
+            "export_file followed the link"
+        );
+    }
+
+    #[test]
+    fn an_image_inside_the_root_is_still_inlined() {
+        let t = tree("contain-inside");
+        let body = img("ok.png");
+        let html = assemble_standalone("Doc", &body, "", Some(&t.sub), Some(&t.sub));
+        assert!(inlined(&html), "{html}");
+
+        let md = t.sub.join("doc.md");
+        std::fs::write(&md, format!("{body}\n")).unwrap();
+        assert!(inlined(&export_file(&md).unwrap()));
+    }
+
+    #[test]
+    fn a_vault_root_lets_a_note_reach_a_sibling_folder_and_no_further() {
+        let t = tree("contain-vault");
+        let inline = |src: &str, root: &Path| {
+            let html = assemble_standalone("Doc", &img(src), "", Some(&t.sub), Some(root));
+            inlined(&html)
+        };
+        assert!(inline("../assets/pic.png", &t.vault));
+        assert!(!inline("../assets/pic.png", &t.sub));
+        assert!(!inline("../../outside.png", &t.vault));
+        assert!(!inline("../../outside.png", &t.sub));
+    }
+
+    #[test]
+    fn assemble_standalone_does_not_inline_without_a_base_dir_and_a_root() {
+        let t = tree("contain-none");
+        let body = img("ok.png");
+        for (base, root) in [(Some(&t.sub), None), (None, Some(&t.sub))] {
+            let html = assemble_standalone(
+                "Doc",
+                &body,
+                "",
+                base.map(|p| p.as_path()),
+                root.map(|p| p.as_path()),
+            );
+            assert!(!inlined(&html));
+        }
     }
 }

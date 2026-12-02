@@ -186,7 +186,10 @@ engine is asked to lay out markdown; both are asked to print a page the user can
 which is why the output matches it.
 
 Local images are inlined on the Rust side in both paths. The webview has no filesystem
-permission and does not grow one to export a file.
+permission and does not grow one to export a file. An image is inlined only when it resolves
+inside the root the image protocol serves (the vault root, else the document's folder, for a
+temporary note its scratch folder; `MD_HTML=1` uses the note's folder), and an absolute, rooted,
+`..`-escaping or link-redirected path is left as a broken link.
 
 ## Search without an index
 
