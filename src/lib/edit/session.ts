@@ -30,7 +30,7 @@ import {
 } from './format';
 import { extensionFor, imageMarkdown, pickImage } from './paste';
 import { expandSnippet } from './snippets';
-import { computeSplice, sameText, utf8Length } from './splice';
+import { computeSplice, fileText, sameText, utf8Length } from './splice';
 import './editor.css';
 
 /**
@@ -164,7 +164,7 @@ export async function createSession(options: SessionOptions): Promise<Session> {
   async function save(attempt = 0): Promise<boolean> {
     if (destroyed) return false;
 
-    const current = view.state.doc.toString();
+    const current = fileText(view.state.doc.toString(), baseline);
     const startedAt = rev;
     const splice = computeSplice(baseline, current);
     if (splice === null) {
