@@ -133,7 +133,7 @@ pub fn resolve(root: &Path, request_path: &str) -> Result<PathBuf, StatusCode> {
 /// [`resolve`] inside the temporary notes folder, which is narrower: images
 /// only, from folders that are still real, and no link even one that stays
 /// inside.
-fn resolve_scratch(dir: &Path, request_path: &str) -> Result<PathBuf, StatusCode> {
+pub(crate) fn resolve_scratch(dir: &Path, request_path: &str) -> Result<PathBuf, StatusCode> {
     let resolved = resolve(dir, request_path)?;
     let is_image = resolved
         .extension()
