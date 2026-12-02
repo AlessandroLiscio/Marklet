@@ -106,13 +106,13 @@ fn coalesce(rx: &mpsc::Receiver<()>, window: Duration, mut on_change: impl FnMut
         // Keep draining and pushing the deadline out on every further signal
         // that arrives inside the window — this is what turns N raw events
         // into exactly one callback instead of firing per event.
+        //
+        // A zero wait is still a read: if this thread was descheduled past
+        // the deadline, signals already queued are part of the burst, not a
+        // second one.
         let mut deadline = Instant::now() + window;
         loop {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            match rx.recv_timeout(deadline - now) {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(()) => deadline = Instant::now() + window,
                 Err(mpsc::RecvTimeoutError::Timeout) => break,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -126,79 +126,121 @@ fn coalesce(rx: &mpsc::Receiver<()>, window: Duration, mut on_change: impl FnMut
 mod tests {
     use super::*;
     use std::fs;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
 
     /// A short window so the test suite stays fast; the timing logic being
     /// proven does not care what the constant's actual value is.
     const TEST_WINDOW: Duration = Duration::from_millis(30);
 
+    /// Only a hang guard for `recv_timeout`, never a synchronisation delay: a
+    /// healthy run returns as soon as the callback fires, so a loaded machine
+    /// stretches the wait but cannot fail the test.
+    const HANG_GUARD: Duration = Duration::from_secs(10);
+
+    /// Runs `coalesce` on its own thread, with a callback that sends on the
+    /// returned channel. Tests wait on that channel for events instead of
+    /// sleeping on the wall clock, which a loaded machine stretches at will.
+    /// The sender lives in the callback, so once the thread has been joined the
+    /// channel holds every callback that ever fired.
+    fn spawn_coalesce(
+        rx: mpsc::Receiver<()>,
+        window: Duration,
+    ) -> (thread::JoinHandle<()>, mpsc::Receiver<()>) {
+        let (called_tx, called_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            coalesce(&rx, window, move || {
+                called_tx.send(()).unwrap();
+            });
+        });
+        (handle, called_rx)
+    }
+
     #[test]
     fn coalesces_a_burst_into_exactly_one_callback() {
         let (tx, rx) = mpsc::channel();
-        let count = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&count);
-        let handle = thread::spawn(move || {
-            coalesce(&rx, TEST_WINDOW, move || {
-                counted.fetch_add(1, Ordering::SeqCst);
-            });
-        });
 
-        // Simulate a save's write + rename + chmod: three raw signals a few
-        // ms apart, well inside the debounce window.
+        // Simulate a save's write + rename + chmod: three raw signals, all
+        // queued before the thread starts so they are in one burst however the
+        // OS schedules it.
         for _ in 0..3 {
             tx.send(()).unwrap();
-            thread::sleep(Duration::from_millis(5));
         }
-        // Let the window elapse with no further signal so the callback fires.
-        thread::sleep(TEST_WINDOW * 3);
-        assert_eq!(count.load(Ordering::SeqCst), 1, "one burst, one callback");
+        let (handle, called) = spawn_coalesce(rx, TEST_WINDOW);
+
+        called
+            .recv_timeout(HANG_GUARD)
+            .expect("the burst's callback");
 
         drop(tx);
         handle.join().unwrap();
         assert_eq!(
-            count.load(Ordering::SeqCst),
-            1,
-            "no extra callback on shutdown"
+            called.iter().count(),
+            0,
+            "one burst, one callback, and none extra on shutdown"
+        );
+    }
+
+    #[test]
+    fn a_thread_that_runs_late_does_not_split_a_burst() {
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..3 {
+            tx.send(()).unwrap();
+        }
+        // A zero window is the limit case of a thread descheduled past its
+        // deadline: the window is over before the first signal is looked at.
+        let (handle, called) = spawn_coalesce(rx, Duration::ZERO);
+
+        called
+            .recv_timeout(HANG_GUARD)
+            .expect("the burst's callback");
+
+        drop(tx);
+        handle.join().unwrap();
+        assert_eq!(
+            called.iter().count(),
+            0,
+            "signals already queued stay in the burst"
         );
     }
 
     #[test]
     fn two_bursts_separated_by_the_window_are_two_callbacks() {
         let (tx, rx) = mpsc::channel();
-        let count = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&count);
-        let handle = thread::spawn(move || {
-            coalesce(&rx, TEST_WINDOW, move || {
-                counted.fetch_add(1, Ordering::SeqCst);
-            });
-        });
+        let (handle, called) = spawn_coalesce(rx, TEST_WINDOW);
 
-        tx.send(()).unwrap();
-        thread::sleep(TEST_WINDOW * 3); // let the first burst's callback fire
-        tx.send(()).unwrap();
-        thread::sleep(TEST_WINDOW * 3); // let the second burst's callback fire
-
-        assert_eq!(count.load(Ordering::SeqCst), 2);
+        // Each callback must wait out a full window of silence. Only a lower
+        // bound is asserted: a loaded machine can stretch the wait, never
+        // shorten it, so this proves the debounce without racing the scheduler.
+        for burst in ["first", "second"] {
+            let sent = Instant::now();
+            tx.send(()).unwrap();
+            // Waiting for the first callback is also what separates the two
+            // bursts.
+            called
+                .recv_timeout(HANG_GUARD)
+                .unwrap_or_else(|_| panic!("the {burst} burst's callback"));
+            assert!(
+                sent.elapsed() >= TEST_WINDOW,
+                "the {burst} callback waited out the window"
+            );
+        }
 
         drop(tx);
         handle.join().unwrap();
+        assert_eq!(
+            called.iter().count(),
+            0,
+            "two bursts, two callbacks and no third"
+        );
     }
 
     #[test]
     fn an_idle_receiver_never_calls_back() {
         let (tx, rx) = mpsc::channel();
-        let count = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&count);
-        let handle = thread::spawn(move || {
-            coalesce(&rx, TEST_WINDOW, move || {
-                counted.fetch_add(1, Ordering::SeqCst);
-            });
-        });
+        let (handle, called) = spawn_coalesce(rx, TEST_WINDOW);
 
         drop(tx); // disconnect with no signal ever sent
         handle.join().unwrap();
-        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert_eq!(called.iter().count(), 0);
     }
 
     /// End-to-end through the real `notify` backend: proves `watch` wires a
@@ -211,10 +253,9 @@ mod tests {
         let path = dir.join("watched.md");
         fs::write(&path, "before").unwrap();
 
-        let count = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&count);
+        let (called_tx, called) = mpsc::channel();
         let _watch = watch(&path, move || {
-            counted.fetch_add(1, Ordering::SeqCst);
+            let _ = called_tx.send(());
         })
         .expect("watch a real file");
 
@@ -224,16 +265,13 @@ mod tests {
         fs::write(&tmp, "after").unwrap();
         fs::rename(&tmp, &path).unwrap();
 
-        // Generous poll: real filesystem events, unlike the synthetic tests
-        // above, are not on a clock this test controls.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while count.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(
-            count.load(Ordering::SeqCst),
-            1,
-            "exactly one callback for one save"
-        );
+        // Real filesystem events, unlike the synthetic tests above, are not on
+        // a clock this test controls: wait for the callback, not for a time.
+        // "One callback per burst" is the synthetic tests' claim; here a
+        // second callback can only mean the OS delivered the save's events more
+        // than a window apart, which no test can pin down.
+        called
+            .recv_timeout(HANG_GUARD)
+            .expect("a callback for the save");
     }
 }
