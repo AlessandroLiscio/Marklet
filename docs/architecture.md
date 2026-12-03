@@ -202,9 +202,11 @@ image. One image file may be at most 25 MiB, and one document inlines at most 10
 in all, counted for every `<img>` it emits (the output repeats the data URI each time an image is used). A
 file is read once per export and its data URI reused, which is why a repeated image is cheap to read but
 not free against the total. An image over either cap is treated like one that does not resolve: a relative
-`src` stays as the author wrote it, an app address is emptied, and nothing says so in the output. The
-`export_html` command does all of this on a blocking thread, not the main one, so a large document does not
-freeze the window.
+`src` stays as the author wrote it, an app address is emptied, and the file itself does not say so. The
+count does reach the user: `export_html` returns `ExportedHtml { path, skipped_images }`, one for every
+`<img>` a cap left out (a repeated image counts each time; a missing, unreadable or non-image file is not
+counted), and the status line after the export reports it. The `export_html` command does all of this on a
+blocking thread, not the main one, so a large document does not freeze the window.
 
 ## Search without an index
 
