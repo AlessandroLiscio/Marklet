@@ -132,7 +132,7 @@ vi.mock('../../src/lib/ipc', () => ({
   },
   savePastedImage: async () => '',
   spliceRange: async () => ({ len: 0 }),
-  exportHtml: async () => '',
+  exportHtml: async () => ({ path: '', skipped_images: 0 }),
   exportPdf: async () => '',
   indexVault: async () => ({}),
   openExternal: async () => '',

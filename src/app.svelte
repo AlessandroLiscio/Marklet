@@ -630,9 +630,11 @@
       if (format === 'pdf') {
         say(`Saved ${await exportPdf(source, target)}`);
       } else {
-        const { serializeEnrichedDocument } = await import('./lib/rich/export');
+        const { serializeEnrichedDocument, exportedHtmlNotice } = await import('./lib/rich/export');
         const { bodyHtml, extraCss } = await serializeEnrichedDocument(root);
-        say(`Saved ${await exportHtml(source, bodyHtml, extraCss, target)}`);
+        const done = await exportHtml(source, bodyHtml, extraCss, target);
+        // A left-out image is a warning: caution colour, shown longer.
+        say(exportedHtmlNotice(done), done.skipped_images > 0);
       }
     } catch (error) {
       say(reason(error), true);
