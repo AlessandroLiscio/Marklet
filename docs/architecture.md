@@ -189,7 +189,24 @@ Local images are inlined on the Rust side in both paths. The webview has no file
 permission and does not grow one to export a file. An image is inlined only when it resolves
 inside the root the image protocol serves (the vault root, else the document's folder, for a
 temporary note its scratch folder; `MD_HTML=1` uses the note's folder), and an absolute, rooted,
-`..`-escaping or link-redirected path is left as a broken link.
+`..`-escaping or link-redirected path is left as a broken link. Only files with an image type are
+inlined, whatever their name. The images the app itself rendered carry its own address
+(`http://marklet.localhost/` on Windows, `marklet://localhost/` elsewhere, plus `__marklet_scratch__/`
+for a temporary note); the export reads those back through the image protocol's own `resolve` (a saved
+document honours the plain route only, a temporary note the scratch route only), cutting the query and
+fragment, and one that does not resolve to an allowed image, or is over a size cap, has its `src`
+emptied so the alt text shows and no app address is left in the file.
+
+The inlining is capped, because the file is built in memory and a data URI is a third larger than its
+image. One image file may be at most 25 MiB, and one document inlines at most 100 MiB of raw image bytes
+in all, counted for every `<img>` it emits (the output repeats the data URI each time an image is used). A
+file is read once per export and its data URI reused, which is why a repeated image is cheap to read but
+not free against the total. An image over either cap is treated like one that does not resolve: a relative
+`src` stays as the author wrote it, an app address is emptied, and the file itself does not say so. The
+count does reach the user: `export_html` returns `ExportedHtml { path, skipped_images }`, one for every
+`<img>` a cap left out (a repeated image counts each time; a missing, unreadable or non-image file is not
+counted), and the status line after the export reports it. The `export_html` command does all of this on a
+blocking thread, not the main one, so a large document does not freeze the window.
 
 ## Search without an index
 

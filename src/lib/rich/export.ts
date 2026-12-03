@@ -18,6 +18,15 @@
  * round trip rather than one call.
  */
 
+import type { ExportedHtml } from '../ipc';
+
+/** The status line after an HTML export: where it went, and how many images the size caps left out. */
+export function exportedHtmlNotice(done: ExportedHtml): string {
+  const n = done.skipped_images;
+  if (n === 0) return `Saved ${done.path}`;
+  return `Saved ${done.path} — ${n} ${n === 1 ? 'image' : 'images'} left out (too large to embed)`;
+}
+
 /** What the export needs from the live page. */
 export interface EnrichedDocument {
   /** The document body, already enriched, ready to be wrapped by Rust. */

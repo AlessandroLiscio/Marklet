@@ -287,9 +287,17 @@ export function exportPdf(path: string, target?: string | null): Promise<string>
   return invoke<string>('export_pdf', { path, target: target ?? null });
 }
 
+/** Mirrors `ipc::ExportedHtml`. */
+export interface ExportedHtml {
+  /** The file that was written. */
+  path: string;
+  /** Images left out because of a size cap, one per `<img>`; a missing or non-image file is not counted. */
+  skipped_images: number;
+}
+
 /**
  * Writes the document on screen as one standalone HTML file, and answers with
- * the file it wrote.
+ * the file it wrote and how many images the size caps left out of it.
  *
  * `bodyHtml` is the enriched DOM, serialized by `src/lib/rich/export.ts`;
  * `extraCss` is whatever stylesheet that markup needs to lay out (KaTeX's).
@@ -303,8 +311,8 @@ export function exportHtml(
   bodyHtml: string,
   extraCss: string,
   target?: string | null,
-): Promise<string> {
-  return invoke<string>('export_html', {
+): Promise<ExportedHtml> {
+  return invoke<ExportedHtml>('export_html', {
     path,
     body_html: bodyHtml,
     extra_css: extraCss,
