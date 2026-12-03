@@ -194,8 +194,17 @@ inlined, whatever their name. The images the app itself rendered carry its own a
 (`http://marklet.localhost/` on Windows, `marklet://localhost/` elsewhere, plus `__marklet_scratch__/`
 for a temporary note); the export reads those back through the image protocol's own `resolve` (a saved
 document honours the plain route only, a temporary note the scratch route only), cutting the query and
-fragment, and one that does not resolve to an allowed image has its `src` emptied so the alt text shows
-and no app address is left in the file.
+fragment, and one that does not resolve to an allowed image, or is over a size cap, has its `src`
+emptied so the alt text shows and no app address is left in the file.
+
+The inlining is capped, because the file is built in memory and a data URI is a third larger than its
+image. One image file may be at most 25 MiB, and one document inlines at most 100 MiB of raw image bytes
+in all, counted for every `<img>` it emits (the output repeats the data URI each time an image is used). A
+file is read once per export and its data URI reused, which is why a repeated image is cheap to read but
+not free against the total. An image over either cap is treated like one that does not resolve: a relative
+`src` stays as the author wrote it, an app address is emptied, and nothing says so in the output. The
+`export_html` command does all of this on a blocking thread, not the main one, so a large document does not
+freeze the window.
 
 ## Search without an index
 
