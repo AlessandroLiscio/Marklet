@@ -697,14 +697,14 @@ fn export_root(root: &AssetRoot, notes: &ScratchNotes, resolved: &Path) -> Optio
 }
 
 /// The standalone page for an export: the webview's body with its local images
-/// inlined from inside [`export_root`].
+/// inlined from inside [`export_root`], and how many images a size cap left out.
 fn assemble_export(
     root: &AssetRoot,
     notes: &ScratchNotes,
     resolved: &Path,
     body_html: &str,
     extra_css: &str,
-) -> String {
+) -> (String, usize) {
     let title = resolved
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1691,6 +1691,19 @@ fn print_platform_pdf(
     crate::export::pdf::print_to_pdf()
 }
 
+/// What a successful HTML export leaves behind.
+///
+/// The path written, and how many images the size caps left out of the file, so
+/// the status line can say so instead of the export looking complete.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExportedHtml {
+    /// The file that was written.
+    pub path: String,
+    /// Images left out because of a size cap, one per `<img>`. A missing,
+    /// unreadable or non-image file is not counted.
+    pub skipped_images: usize,
+}
+
 /// Writes the live, already-enriched document as one standalone HTML file, at
 /// `target` when the caller has one from the save dialog and beside the
 /// document otherwise.
@@ -1704,7 +1717,7 @@ fn print_platform_pdf(
 /// Runs off the main thread: reading and encoding the images and writing the file
 /// can take long, and a synchronous command would freeze the window meanwhile.
 /// The images are capped (`export/html.rs`): one over a cap is left out, not an
-/// error.
+/// error, and the reply counts them in `skipped_images`.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn export_html(
     app: tauri::AppHandle,
@@ -1712,7 +1725,7 @@ pub async fn export_html(
     body_html: String,
     extra_css: String,
     target: Option<String>,
-) -> Result<String, IpcError> {
+) -> Result<ExportedHtml, IpcError> {
     blocking(move || {
         let root = app.state::<AssetRoot>();
         let notes = app.state::<ScratchNotes>();
@@ -1720,7 +1733,8 @@ pub async fn export_html(
         let resolved = export_source(&root, &notes, &PathBuf::from(path), target.is_some())?;
         let target = export_destination(&resolved, "html", target, &picked)?;
 
-        let document = assemble_export(&root, &notes, &resolved, &body_html, &extra_css);
+        let (document, skipped_images) =
+            assemble_export(&root, &notes, &resolved, &body_html, &extra_css);
 
         std::fs::write(&target, document).map_err(|e| {
             IpcError::new(
@@ -1730,7 +1744,10 @@ pub async fn export_html(
             )
         })?;
 
-        Ok(target.display().to_string())
+        Ok(ExportedHtml {
+            path: target.display().to_string(),
+            skipped_images,
+        })
     })
     .await
 }
@@ -2175,8 +2192,11 @@ mod tests {
         assert!(opened.doc.html.contains(AssetRoot::url_prefix()));
 
         let notes = ScratchNotes::at(dir.join("scratch"));
-        let html = assemble_export(&root, &notes, Path::new(&opened.path), &opened.doc.html, "");
+        let (html, skipped) =
+            assemble_export(&root, &notes, Path::new(&opened.path), &opened.doc.html, "");
         assert_eq!(html.matches("data:image/png;base64,").count(), 1, "{html}");
+        // The missing and the non-image file are not images a cap left out.
+        assert_eq!(skipped, 0);
         assert!(!html.contains(AssetRoot::url_prefix()), "{html}");
     }
 
@@ -2205,7 +2225,7 @@ mod tests {
         );
         let body = format!(r#"<img src="{src}" alt="">"#);
         let notes = ScratchNotes::at(dir.join("scratch"));
-        let html = assemble_export(&root, &notes, Path::new(&opened.path), &body, "");
+        let html = assemble_export(&root, &notes, Path::new(&opened.path), &body, "").0;
         assert!(
             !html.contains("data:") && !html.contains("localhost"),
             "{html}"
@@ -3273,7 +3293,7 @@ mod scratch_tests {
         w.root.set(&w.home);
 
         let img = |src: String| format!(r#"<img src="{src}" alt="">"#);
-        let export = |body: String| assemble_export(&w.root, &w.notes, &note, &body, "");
+        let export = |body: String| assemble_export(&w.root, &w.notes, &note, &body, "").0;
 
         let own = export(img(format!(
             "{}assets/untitled-1-1.png",

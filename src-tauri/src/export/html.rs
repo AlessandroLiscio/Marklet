@@ -70,7 +70,7 @@ fn export_file_capped(path: &Path, caps: &Caps) -> Result<String, ExportError> {
     let doc = render::render(&bytes, RenderOpts::default());
     let base_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
     let body = match base_dir {
-        Some(dir) => inline_local_images(&doc.html, dir, dir, None, caps),
+        Some(dir) => inline_local_images(&doc.html, dir, dir, None, caps).0,
         None => doc.html,
     };
 
@@ -115,6 +115,10 @@ pub struct AppImages<'a> {
 /// 3. wraps the result in the same zero-network document shell
 ///    [`export_file`] uses.
 ///
+/// Returns the document and how many images a size cap left out of it, one per
+/// `<img>` (a repeated image counts each time). A missing, unreadable or
+/// non-image file, or one outside `root`, is not counted: only a cap is.
+///
 /// `extra_css` is trusted, already-rendered CSS text from the app's own
 /// bundle (see `src/lib/rich/export.ts`), not attacker-controlled markdown —
 /// it is concatenated as-is, the same way [`STANDALONE_CSS`] is.
@@ -125,7 +129,7 @@ pub fn assemble_standalone(
     base_dir: Option<&Path>,
     root: Option<&Path>,
     app: Option<&AppImages>,
-) -> String {
+) -> (String, usize) {
     assemble_capped(
         title,
         enriched_body_html,
@@ -145,12 +149,12 @@ fn assemble_capped(
     root: Option<&Path>,
     app: Option<&AppImages>,
     caps: &Caps,
-) -> String {
-    let body = match (base_dir, root) {
+) -> (String, usize) {
+    let (body, skipped) = match (base_dir, root) {
         (Some(dir), Some(root)) => inline_local_images(enriched_body_html, dir, root, app, caps),
-        _ => enriched_body_html.to_string(),
+        _ => (enriched_body_html.to_string(), 0),
     };
-    standalone_document(title, &body, Some(extra_css))
+    (standalone_document(title, &body, Some(extra_css)), skipped)
 }
 
 /// What can go wrong turning a file into standalone HTML.
@@ -274,9 +278,9 @@ fn inline_local_images(
     root: &Path,
     app: Option<&AppImages>,
     caps: &Caps,
-) -> String {
+) -> (String, usize) {
     let Ok(root) = crate::webpath::canonicalize(root) else {
-        return html.to_string();
+        return (html.to_string(), 0);
     };
     let root = root.as_path();
     let mut inliner = Inliner::new(caps);
@@ -292,7 +296,7 @@ fn inline_local_images(
         rest = &from_tag[tag_len..];
     }
     out.push_str(rest);
-    out
+    (out, inliner.skipped)
 }
 
 fn rewrite_img_tag(
@@ -386,10 +390,13 @@ struct Inliner<'a> {
     caps: &'a Caps,
     /// Raw image bytes emitted so far, against `caps.total`.
     used: u64,
-    /// Each file's data URI and raw length, or `None` when it was refused or
-    /// unreadable, by canonical path. A file is read once per export: a later
-    /// use gets the same answer even if the file changes meanwhile.
-    cache: HashMap<PathBuf, Option<(String, u64)>>,
+    /// Images left out because of a size cap, counted for every `<img>` (a repeated
+    /// image counts each time). A missing, unreadable or non-image file is not one.
+    skipped: usize,
+    /// Each file's data URI and raw length, or the reason it was refused or was
+    /// unreadable (`true`: a size cap), by canonical path. A file is read once per
+    /// export: a later use gets the same answer even if the file changes meanwhile.
+    cache: HashMap<PathBuf, Result<(String, u64), bool>>,
 }
 
 impl<'a> Inliner<'a> {
@@ -397,6 +404,7 @@ impl<'a> Inliner<'a> {
         Inliner {
             caps,
             used: 0,
+            skipped: 0,
             cache: HashMap::new(),
         }
     }
@@ -413,24 +421,31 @@ impl<'a> Inliner<'a> {
         }
         // `used <= total` always holds: only a length that fits is added.
         let left = self.caps.total - self.used;
-        let (uri, len) = match self.cache.get(file) {
-            Some(known) => known.as_ref()?,
+        let known = match self.cache.get(file) {
+            Some(known) => known,
             None => {
                 let max = self.caps.file.min(left);
                 let read = crate::scratch::read_leaf_capped(file, max)
-                    .ok()
+                    // `too_large` is the one `InvalidData` the read gives.
+                    .map_err(|e| e.kind() == std::io::ErrorKind::InvalidData)
                     .map(|bytes| {
                         let uri = format!("data:{mime};base64,{}", base64_encode(&bytes));
                         (uri, bytes.len() as u64)
                     });
-                self.cache
-                    .entry(file.to_path_buf())
-                    .or_insert(read)
-                    .as_ref()?
+                self.cache.entry(file.to_path_buf()).or_insert(read)
+            }
+        };
+        let (uri, len) = match known {
+            Ok(read) => read,
+            Err(capped) => {
+                // Counted at every use, a cached refusal included.
+                self.skipped += usize::from(*capped);
+                return None;
             }
         };
         // Counted at every use, a cached one included: the output holds the URI again.
         if *len > left {
+            self.skipped += 1;
             return None;
         }
         self.used += len;
@@ -613,7 +628,7 @@ mod tests {
 
     #[test]
     fn assemble_standalone_preserves_real_katex_and_svg_markup_verbatim() {
-        let html = assemble_standalone("Doc", ENRICHED_BODY, FAKE_KATEX_CSS, None, None, None);
+        let html = assemble_standalone("Doc", ENRICHED_BODY, FAKE_KATEX_CSS, None, None, None).0;
 
         assert!(
             html.contains(r#"<span class="katex">"#),
@@ -627,7 +642,7 @@ mod tests {
 
     #[test]
     fn assemble_standalone_never_reintroduces_the_headless_placeholder_shapes() {
-        let html = assemble_standalone("Doc", ENRICHED_BODY, FAKE_KATEX_CSS, None, None, None);
+        let html = assemble_standalone("Doc", ENRICHED_BODY, FAKE_KATEX_CSS, None, None, None).0;
 
         // The two shapes export_file() emits when it cannot render math or
         // Mermaid (see render/mod.rs's own placeholder tests). A regression
@@ -644,7 +659,7 @@ mod tests {
 
     #[test]
     fn assemble_standalone_carries_the_extra_css_and_makes_zero_network_requests() {
-        let html = assemble_standalone("Doc", ENRICHED_BODY, FAKE_KATEX_CSS, None, None, None);
+        let html = assemble_standalone("Doc", ENRICHED_BODY, FAKE_KATEX_CSS, None, None, None).0;
 
         assert!(
             html.contains("KaTeX_Main"),
@@ -666,7 +681,7 @@ mod tests {
         std::fs::write(dir.join("img/pixel.png"), png_bytes).unwrap();
 
         let body = r#"<img src="./img/pixel.png" alt="">"#;
-        let html = assemble_standalone("Doc", body, "", Some(&dir), Some(&dir), None);
+        let html = assemble_standalone("Doc", body, "", Some(&dir), Some(&dir), None).0;
 
         assert!(
             html.contains("data:image/png;base64,"),
@@ -783,9 +798,9 @@ mod tests {
         let t = tree("contain-assemble");
         for src in escapes(&t) {
             let body = img(&src);
-            let html = assemble_standalone("Doc", &body, "", Some(&t.sub), Some(&t.sub), None);
+            let html = assemble_standalone("Doc", &body, "", Some(&t.sub), Some(&t.sub), None).0;
             assert!(!inlined(&html), "{src} was inlined");
-            let untouched = assemble_standalone("Doc", &body, "", None, None, None);
+            let untouched = assemble_standalone("Doc", &body, "", None, None, None).0;
             assert_eq!(html, untouched, "{src} changed the tag");
         }
     }
@@ -809,7 +824,7 @@ mod tests {
         link(&t.sub, "link", &t.base.join("out"));
 
         let body = img("link/s.png");
-        let html = assemble_standalone("Doc", &body, "", Some(&t.sub), Some(&t.sub), None);
+        let html = assemble_standalone("Doc", &body, "", Some(&t.sub), Some(&t.sub), None).0;
         assert!(!inlined(&html), "assemble_standalone followed the link");
 
         let md = t.sub.join("doc.md");
@@ -824,7 +839,7 @@ mod tests {
     fn an_image_inside_the_root_is_still_inlined() {
         let t = tree("contain-inside");
         let body = img("ok.png");
-        let html = assemble_standalone("Doc", &body, "", Some(&t.sub), Some(&t.sub), None);
+        let html = assemble_standalone("Doc", &body, "", Some(&t.sub), Some(&t.sub), None).0;
         assert!(inlined(&html), "{html}");
 
         let md = t.sub.join("doc.md");
@@ -836,7 +851,7 @@ mod tests {
     fn a_vault_root_lets_a_note_reach_a_sibling_folder_and_no_further() {
         let t = tree("contain-vault");
         let inline = |src: &str, root: &Path| {
-            let html = assemble_standalone("Doc", &img(src), "", Some(&t.sub), Some(root), None);
+            let html = assemble_standalone("Doc", &img(src), "", Some(&t.sub), Some(root), None).0;
             inlined(&html)
         };
         assert!(inline("../assets/pic.png", &t.vault));
@@ -855,11 +870,17 @@ mod tests {
 
     /// What `export_html` builds for a saved document: the plain route over `root`.
     fn export_plain(t: &Tree, prefix: &str, src: &str, root: &Path) -> String {
-        export_plain_capped(t, prefix, &img(src), root, &Caps::DEFAULT)
+        export_plain_capped(t, prefix, &img(src), root, &Caps::DEFAULT).0
     }
 
-    /// The same for any body, under `caps`.
-    fn export_plain_capped(t: &Tree, prefix: &str, body: &str, root: &Path, caps: &Caps) -> String {
+    /// The same for any body, under `caps`, with the count of images left out.
+    fn export_plain_capped(
+        t: &Tree,
+        prefix: &str,
+        body: &str,
+        root: &Path,
+        caps: &Caps,
+    ) -> (String, usize) {
         let resolve = |rest: &str| crate::protocol::resolve(root, rest).ok();
         let app = AppImages {
             prefix,
@@ -883,6 +904,7 @@ mod tests {
             Some(scratch),
             Some(&app),
         )
+        .0
     }
 
     /// An app address that was refused: no data, no app address, an empty `src`.
@@ -929,7 +951,8 @@ mod tests {
             Some(&t.sub),
             Some(&t.sub),
             None,
-        );
+        )
+        .0;
         assert!(inlined(&html), "{html}");
     }
 
@@ -1056,7 +1079,8 @@ mod tests {
             }
             for src in [name.to_string(), format!("../{name}")] {
                 let html =
-                    assemble_standalone("Doc", &img(&src), "", Some(&t.sub), Some(&t.vault), None);
+                    assemble_standalone("Doc", &img(&src), "", Some(&t.sub), Some(&t.vault), None)
+                        .0;
                 assert!(!html.contains("data:"), "{src}: {html}");
                 assert!(html.contains(&format!("src=\"{src}\"")), "{src}: {html}");
             }
@@ -1078,7 +1102,7 @@ mod tests {
         );
         assert!(app.contains("data:image/avif;base64,"), "{app}");
         let relative =
-            assemble_standalone("Doc", &img("a.avif"), "", Some(&t.sub), Some(&t.sub), None);
+            assemble_standalone("Doc", &img("a.avif"), "", Some(&t.sub), Some(&t.sub), None).0;
         assert!(relative.contains("data:image/avif;base64,"), "{relative}");
     }
 
@@ -1150,7 +1174,8 @@ mod tests {
                 base.map(|p| p.as_path()),
                 root.map(|p| p.as_path()),
                 None,
-            );
+            )
+            .0;
             assert!(!inlined(&html));
         }
     }
@@ -1163,8 +1188,9 @@ mod tests {
         Caps { file, total }
     }
 
-    /// `body` through `assemble_capped` over `t.sub`, no app address.
-    fn capped(t: &Tree, body: &str, caps: &Caps) -> String {
+    /// `body` through `assemble_capped` over `t.sub`, no app address, with the
+    /// count of images left out.
+    fn capped(t: &Tree, body: &str, caps: &Caps) -> (String, usize) {
         assemble_capped("Doc", body, "", Some(&t.sub), Some(&t.sub), None, caps)
     }
 
@@ -1177,12 +1203,15 @@ mod tests {
         let t = tree("cap-relative");
         let body = img("ok.png");
 
-        let html = capped(&t, &body, &caps(PNG_LEN - 1, u64::MAX));
+        let (html, skipped) = capped(&t, &body, &caps(PNG_LEN - 1, u64::MAX));
         assert!(!inlined(&html), "{html}");
         assert!(html.contains(r#"src="ok.png""#), "{html}");
+        assert_eq!(skipped, 1);
 
         // The cap itself is allowed.
-        assert!(inlined(&capped(&t, &body, &caps(PNG_LEN, u64::MAX))));
+        let (at, skipped) = capped(&t, &body, &caps(PNG_LEN, u64::MAX));
+        assert!(inlined(&at));
+        assert_eq!(skipped, 0);
     }
 
     #[test]
@@ -1190,10 +1219,14 @@ mod tests {
         let t = tree("cap-app");
         for prefix in PREFIXES {
             let body = img(&format!("{prefix}sub/ok.png"));
-            let over = export_plain_capped(&t, prefix, &body, &t.vault, &caps(PNG_LEN - 1, 1000));
+            let (over, skipped) =
+                export_plain_capped(&t, prefix, &body, &t.vault, &caps(PNG_LEN - 1, 1000));
             assert!(emptied(&over), "{prefix}: {over}");
-            let at = export_plain_capped(&t, prefix, &body, &t.vault, &caps(PNG_LEN, 1000));
+            assert_eq!(skipped, 1, "{prefix}");
+            let (at, skipped) =
+                export_plain_capped(&t, prefix, &body, &t.vault, &caps(PNG_LEN, 1000));
             assert!(inlined(&at), "{prefix}: {at}");
+            assert_eq!(skipped, 0, "{prefix}");
         }
     }
 
@@ -1207,9 +1240,11 @@ mod tests {
         std::fs::write(t.sub.join("big.png"), [9u8; 30]).unwrap();
         let body = [img("big.png"), img("ok.png"), img("b.png"), img("c.png")].concat();
 
-        let html = capped(&t, &body, &caps(15, 2 * PNG_LEN));
+        let (html, skipped) = capped(&t, &body, &caps(15, 2 * PNG_LEN));
 
         assert_eq!(data_uris(&html), 2, "{html}");
+        // big.png (over the file cap) and c.png (the total is spent).
+        assert_eq!(skipped, 2);
         assert!(html.contains(r#"src="big.png""#), "{html}");
         assert!(html.contains(r#"src="c.png""#), "{html}");
         assert!(!html.contains(r#"src="ok.png""#) && !html.contains(r#"src="b.png""#));
@@ -1220,20 +1255,76 @@ mod tests {
         let t = tree("cap-repeat");
         let body = img("ok.png").repeat(3);
 
-        let html = capped(&t, &body, &caps(100, 2 * PNG_LEN + 3));
+        let (html, skipped) = capped(&t, &body, &caps(100, 2 * PNG_LEN + 3));
 
         assert_eq!(data_uris(&html), 2, "{html}");
         assert_eq!(html.matches(r#"src="ok.png""#).count(), 1, "{html}");
+        assert_eq!(skipped, 1, "one <img> left out, counted per <img>");
+    }
+
+    #[test]
+    fn a_repeated_image_over_the_file_cap_counts_every_time() {
+        let t = tree("cap-repeat-file");
+        let body = img("ok.png").repeat(3);
+
+        let (_, skipped) = capped(&t, &body, &caps(PNG_LEN - 1, u64::MAX));
+
+        // The second and third use come from the cached refusal.
+        assert_eq!(skipped, 3);
+    }
+
+    #[test]
+    fn images_that_are_missing_unreadable_or_not_images_are_not_counted() {
+        let t = tree("cap-not-counted");
+        std::fs::write(t.sub.join("notes.txt"), "text").unwrap();
+        let body = [
+            img("ok.png"),
+            img("gone.png"),
+            img("notes.txt"),
+            img("../../outside.png"),
+            img("https://example.com/a.png"),
+        ]
+        .concat();
+
+        let (html, skipped) = capped(&t, &body, &caps(100, u64::MAX));
+
+        assert_eq!(data_uris(&html), 1, "{html}");
+        assert_eq!(skipped, 0, "{html}");
+    }
+
+    #[test]
+    fn an_app_image_that_does_not_resolve_is_not_counted() {
+        let t = tree("cap-app-missing");
+        let body = img(&format!("{WINDOWS_PREFIX}sub/gone.png"));
+        let (html, skipped) =
+            export_plain_capped(&t, WINDOWS_PREFIX, &body, &t.vault, &Caps::DEFAULT);
+        assert!(emptied(&html), "{html}");
+        assert_eq!(skipped, 0);
+    }
+
+    #[test]
+    fn a_clean_export_counts_nothing() {
+        let t = tree("cap-clean");
+        let (html, skipped) = capped(&t, &img("ok.png").repeat(2), &Caps::DEFAULT);
+        assert_eq!(data_uris(&html), 2, "{html}");
+        assert_eq!(skipped, 0);
+        // No image at all, and no root to read from.
+        assert_eq!(
+            assemble_standalone("Doc", "<p>x</p>", "", None, None, None).1,
+            0
+        );
     }
 
     #[test]
     fn an_app_image_that_no_longer_fits_the_total_is_emptied() {
         let t = tree("cap-total-app");
         let body = img(&format!("{WINDOWS_PREFIX}sub/ok.png")).repeat(2);
-        let html = export_plain_capped(&t, WINDOWS_PREFIX, &body, &t.vault, &caps(100, PNG_LEN));
+        let (html, skipped) =
+            export_plain_capped(&t, WINDOWS_PREFIX, &body, &t.vault, &caps(100, PNG_LEN));
         assert_eq!(data_uris(&html), 1, "{html}");
         assert!(!html.contains("localhost"), "{html}");
         assert_eq!(html.matches(r#"src="""#).count(), 1, "{html}");
+        assert_eq!(skipped, 1);
     }
 
     #[test]
@@ -1254,6 +1345,19 @@ mod tests {
 
         assert_eq!(first, second);
         assert_eq!(inliner.used, 2 * PNG_LEN);
+        assert_eq!(inliner.skipped, 0);
+    }
+
+    #[test]
+    fn a_cached_refusal_by_a_cap_counts_again() {
+        let t = tree("cap-cache-refusal");
+        let caps = caps(PNG_LEN - 1, u64::MAX);
+        let mut inliner = Inliner::new(&caps);
+        let file = t.sub.join("ok.png");
+
+        assert!(inliner.data_uri(&file, &t.sub).is_none());
+        assert!(inliner.data_uri(&file, &t.sub).is_none());
+        assert_eq!(inliner.skipped, 2);
     }
 
     #[test]
