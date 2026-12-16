@@ -217,8 +217,8 @@ pub fn walk(
             name: name.to_string(),
             dir,
             depth: entry.depth().saturating_sub(1),
-            size: meta.as_ref().map_or(0, std::fs::Metadata::len),
-            mtime_ms: meta.as_ref().map_or(0, mtime_ms),
+            size: meta.as_ref().map_or(0, walkdir::Metadata::len),
+            mtime_ms: meta.as_ref().map_or(0, |m| epoch_ms(m.modified())),
         });
 
         if dir {
@@ -250,7 +250,14 @@ pub fn walk(
 /// one file forever, which is slow but correct. Refusing to scan the vault
 /// because one file has no timestamp is neither.
 pub fn mtime_ms(meta: &std::fs::Metadata) -> u64 {
-    meta.modified()
+    epoch_ms(meta.modified())
+}
+
+/// The conversion behind [`mtime_ms`], on the `modified()` result itself.
+///
+/// `walkdir` 3 has its own `Metadata` type with no conversion to `std`'s, so the walk cannot call [`mtime_ms`]; both go through here so the two cannot disagree about what a missing or pre-epoch time means.
+fn epoch_ms(modified: std::io::Result<SystemTime>) -> u64 {
+    modified
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_millis() as u64)
