@@ -1,84 +1,48 @@
-<!--
-The PR title becomes the squash-merge commit subject, so it follows the commit
-rules: <type>(<scope>): <subject> — imperative, lowercase, no trailing period,
-72 characters or fewer. See CONTRIBUTING.md.
--->
-
 ## Summary
 
-<!-- What this changes and why, in two or three sentences that read on their own. -->
+What changed and why, in a few lines. Add the spec path and the approved plan's files when they exist.
+
+## Closes
+
+One keyword per issue, because GitHub closes only the issue right after each keyword:
 
 Closes #
 
 ## Type of change
 
-<!-- Tick one. It must match the type in the PR title. -->
+Tick one. It must match the Conventional Commit type of the title.
 
-- [ ] `feat` — a new user-facing capability
-- [ ] `fix` — a bug fix
-- [ ] `perf` — performance improvement
-- [ ] `refactor` — restructuring, neither fixes a bug nor adds a feature
-- [ ] `docs` — documentation only
-- [ ] `test` — adding or correcting tests
-- [ ] `build` — build system, dependencies, packaging
-- [ ] `ci` — workflows or pipeline scripts
-- [ ] `chore` — maintenance touching no source or test code
-- [ ] `revert` — reverting a previous commit
+- [ ] `feat` new capability
+- [ ] `fix` bug fix
+- [ ] `perf` performance
+- [ ] `refactor` neither fix nor feature
+- [ ] `docs` documentation only
+- [ ] `test` tests only
+- [ ] `build` build system, dependencies, packaging
+- [ ] `ci` workflows or pipeline scripts
+- [ ] `chore` maintenance
+- [ ] `revert` reverts a commit
 
-## What changed
+## Picture
 
-<!-- The notable changes, one bullet each. Point reviewers at the files that matter. -->
+The smallest view that shows the change: a diagram, a screenshot or a short before and after.
 
--
+## Evidence
 
-## Size impact
+Before: the check that showed the problem and its real output line.
 
-<!--
-Required if this adds ANY dependency, crate or npm package. Say which EDITION it
-lands in, what you measured, and why it is worth paying. The size gate reports
-the installer delta, but the edition is your decision, not its.
+After: the same check and its real output line.
 
-  npm pack <pkg> --pack-destination /tmp >/dev/null && tar -xOf /tmp/<pkg>-*.tgz | xz -9 | wc -c
+## Merge danger
 
-Lite's 2.8 MiB is a promise; full's 12 MiB is a tripwire. See docs/editions.md
-and .claude/skills/size-budget/SKILL.md. "Nothing added" is a valid answer.
--->
-
-Edition: <!-- lite / full / both / n.a. -->
-
-Nothing added.
-
-## How verified
-
-<!--
-The commands you actually ran and their result. "Should work" is not
-verification. If you skipped a check, say which and why.
--->
-
-```bash
-
-```
-
-Result:
+One-way or two-way door, and how much could break.
 
 ## Breaking changes
 
-<!--
-"None" if there are none. Otherwise: what breaks, who it affects, and the
-migration step. A breaking change also needs `!` in the title and a
-`BREAKING CHANGE:` footer on the commit.
--->
-
 None
 
-## Checklist
+## Reviews
 
-- [ ] Title follows `<type>(<scope>): <subject>` and reads as the squash-merge subject
-- [ ] Linked to an issue above, or the body explains why there isn't one
-- [ ] Scoped to a single concern — a reviewer can hold the whole change in their head
-- [ ] Any new dependency has its measured compressed size **and edition** in **Size impact**
-- [ ] If this differs between the two editions, `docs/editions.md` has a row for it
-- [ ] Nothing heavy added to a static import (`npm run check:imports` passes)
-- [ ] Tests added or updated for the changed behaviour, or not applicable
-- [ ] `CHANGELOG.md` updated under `## [Unreleased]` if this is user-visible
-- [ ] No secrets, tokens or credentials in the diff
+Reviews: code-review (Codex) N findings, simplify N, security (Codex) N or skipped (reason)
+
+<!-- Agent: add the exact Co-Authored-By line your harness gives as the last line of this body, in Personal repositories only. -->
