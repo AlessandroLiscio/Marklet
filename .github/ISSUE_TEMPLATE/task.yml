@@ -1,48 +1,31 @@
 name: Task
-description: Development work that is neither a bug nor a user-facing feature
+description: One buildable piece of a spec, or development work that is neither a bug nor a feature
 title: 'chore: '
-labels: [task]
+labels: [chore]
 body:
   - type: textarea
     id: what
     attributes:
-      label: What needs doing
+      label: What to build
+      description: One short paragraph, the behaviour or change and why it is needed. Link the spec when one exists.
     validations:
       required: true
 
   - type: textarea
-    id: why
+    id: blocked-by
     attributes:
-      label: Why now
-      description: What is blocked, or what gets worse if this waits.
-    validations:
-      required: true
-
-  - type: dropdown
-    id: phase
-    attributes:
-      label: Which phase does this belong to
-      description: From the implementation plan. "Not in the plan" is a valid answer.
-      options:
-        - P1 render core
-        - P1b design system
-        - P1c CLI and headless export
-        - P2 app shell and first paint
-        - P3 reading experience
-        - P4 rich rendering
-        - P5 vault
-        - P6 Windows platform integration
-        - P7 editing
-        - P8 export
-        - P9 hardening and release
-        - Not in the plan
+      label: Blocked by
+      description: Issue numbers that must land first, or "nothing".
+      value: nothing
     validations:
       required: true
 
   - type: textarea
-    id: done
+    id: acceptance
     attributes:
-      label: How we will know it is done
-      description: Verifiable — a command that passes, or an observable behaviour.
+      label: Acceptance criteria
+      description: A check someone can run or observe, one line per criterion.
+      value: |
+        - [ ]
     validations:
       required: true
