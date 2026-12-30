@@ -23,13 +23,13 @@
     "size": "node scripts/size-report.mjs"
   },
   "devDependencies": {
-    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@sveltejs/vite-plugin-svelte": "^7.4.0",
     "@tauri-apps/cli": "^2.12.6",
     "happy-dom": "^21.0.4",
-    "svelte": "^5.61.0",
-    "svelte-check": "^4.8.0",
+    "svelte": "^5.63.0",
+    "svelte-check": "^4.8.2",
     "typescript": "^5.9.3",
-    "vite": "^8.4.2",
+    "vite": "^8.4.6",
     "vitest": "^5.1.2"
   },
   "dependencies": {
@@ -37,10 +37,10 @@
     "@codemirror/lang-markdown": "^6.5.3",
     "@codemirror/language": "^6.13.1",
     "@codemirror/state": "^6.7.6",
-    "@codemirror/view": "^6.44.3",
+    "@codemirror/view": "^6.44.5",
     "@tauri-apps/api": "^2.12.5",
-    "highlight.js": "^11.12.0",
-    "katex": "^0.19.1",
+    "highlight.js": "^11.13.0",
+    "katex": "^0.19.3",
     "mermaid": "^13.0.0"
   },
   "//": "mermaid/katex/highlight.js (P4) are reached only via import() from src/lib/rich/index.ts's enrich() — never from src/main.ts or any static import; npm run check:imports enforces it. Editor deps (@codemirror/*) land in P7 the same way. See .claude/skills/size-budget/SKILL.md. happy-dom is test-only (tests/unit/rich-enrich.test.ts's @vitest-environment override) and never ships."
